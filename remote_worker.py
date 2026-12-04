@@ -1,0 +1,426 @@
+"""Remote TPU worker executed on Colab v5e-1 VMs.
+
+Lifecycle:
+1. Installs model-specific dependencies via `uv` / `pip`.
+2. Loads the single assigned model onto TPU (`torch_tpu`).
+3. Writes `/content/status/_worker.json` = ready, then polls `/content/inbox/*.json`.
+4. Processes image_create, image_edit, svg_maker, or enhancer jobs and writes outputs to `/content/done/`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from xml.etree import ElementTree
+
+from PIL import Image, ImageDraw, ImageOps
+
+INBOX_DIR = Path("/content/inbox")
+WORK_DIR = Path("/content/work")
+DONE_DIR = Path("/content/done")
+STATUS_DIR = Path("/content/status")
+CANCEL_DIR = Path("/content/cancel")
+CACHE_DIR = Path("/content/model_cache")
+
+for _d in (INBOX_DIR, WORK_DIR, DONE_DIR, STATUS_DIR, CANCEL_DIR, CACHE_DIR):
+    _d.mkdir(parents=True, exist_ok=True)
+
+
+def write_json_atomic(path: Path, payload: dict) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def write_worker_state(state: str, model_id: str, detail: str = "", error: str = "") -> None:
+    write_json_atomic(
+        STATUS_DIR / "_worker.json",
+        {"state": state, "model_id": model_id, "detail": detail, "error": error, "ts": time.time()},
+    )
+
+
+def write_job_status(
+    job_id: str,
+    stage: str,
+    progress: float = 0.0,
+    detail: str = "",
+    output_paths: list[str] | None = None,
+    preview_path: str = "",
+    error: str = "",
+) -> None:
+    write_json_atomic(
+        STATUS_DIR / f"{job_id}.json",
+        {
+            "id": job_id,
+            "stage": stage,
+            "progress": round(float(progress), 1),
+            "detail": detail,
+            "output_paths": output_paths or [],
+            "preview_path": preview_path,
+            "error": error,
+        },
+    )
+
+
+def _pip_install(pkgs: list[str]) -> None:
+    cmd = ["uv", "pip", "install", "--system", "-q", *pkgs]
+    if subprocess.run(cmd).returncode != 0:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", *pkgs], check=True)
+
+
+def install_model_deps(task_group: str, source: str) -> None:
+    if task_group == "qwen_image":
+        _pip_install(["diffusers>=0.41.0", "accelerate", "safetensors", "gguf>=0.14.0", "peft>=0.13.0", "huggingface_hub", "sentencepiece", "protobuf"])
+    elif task_group == "svg":
+        pkgs = ["transformers==4.46.3", "tokenizers==0.20.3", "safetensors", "einops", "addict", "easydict", "accelerate", "huggingface_hub", "resvg-py"]
+        _pip_install(pkgs)
+    elif task_group == "enhancer":
+        if "kandinsky" in source.lower():
+            _pip_install([
+                "diffusers>=0.41.0",
+                "accelerate",
+                "safetensors",
+                "kandinsky-image-sr @ https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-GGUF/resolve/main/python/kandinsky_image_sr-1.1.1-py3-none-any.whl",
+            ])
+        else:
+            _pip_install(["diffusers>=0.41.0", "transformers>=4.46.0", "accelerate", "safetensors", "huggingface_hub"])
+
+
+def enable_tpu_cuda_shim(tpu_device) -> None:
+    """Redirect hardcoded .cuda() calls in custom HF repos onto torch_tpu and fix non-contiguous group_norm."""
+    import torch
+
+    torch.cuda.is_available = lambda: True  # type: ignore[assignment]
+    torch.cuda.device_count = lambda: 1  # type: ignore[assignment]
+    torch.cuda.current_device = lambda: 0  # type: ignore[assignment]
+    torch.cuda.empty_cache = lambda: None  # type: ignore[assignment]
+    torch.Tensor.cuda = lambda self, *a, **kw: self.to(tpu_device)  # type: ignore[method-assign]
+    torch.nn.Module.cuda = lambda self, *a, **kw: self.to(tpu_device)  # type: ignore[method-assign]
+
+    if not getattr(torch, "_tpu_group_norm_patched", False):
+        _orig_group_norm = torch.group_norm
+
+        def _safe_group_norm(input, num_groups, weight=None, bias=None, eps=1e-5, cudnn_enabled=True):
+            if not input.is_contiguous():
+                input = input.contiguous()
+            return _orig_group_norm(input, num_groups, weight, bias, eps, cudnn_enabled)
+
+        torch.group_norm = _safe_group_norm  # type: ignore[assignment]
+        torch._tpu_group_norm_patched = True  # type: ignore[attr-defined]
+
+
+def flatten_alpha(image: Image.Image) -> Image.Image:
+    if image.mode not in ("RGBA", "LA", "PA") and "transparency" not in image.info:
+        return image.convert("RGB")
+    rgba = image.convert("RGBA")
+    white = Image.new("RGB", rgba.size, (255, 255, 255))
+    white.paste(rgba, mask=rgba.getchannel("A"))
+    return white
+
+
+def render_svg_preview(svg_text: str, out_png: Path) -> Path:
+    """Render an SVG string to a PNG preview thumbnail for native Tkinter viewing."""
+    try:
+        import resvg_py  # type: ignore
+
+        png_bytes = resvg_py.svg_to_bytes(svg_string=svg_text, width=1024)
+        out_png.write_bytes(png_bytes)
+        return out_png
+    except Exception:
+        img = Image.new("RGB", (512, 512), (245, 245, 245))
+        draw = ImageDraw.Draw(img)
+        draw.text((24, 24), f"SVG generated ({len(svg_text)} bytes)\nOpen .svg in browser", fill=(40, 40, 40))
+        img.save(out_png, format="PNG")
+        return out_png
+
+
+def load_model_runner(task_group: str, model_id: str, source: str, params: dict):
+    import torch
+    import torch_tpu  # noqa: F401
+
+    tpu_device = torch.device("tpu:0")
+
+    if task_group == "qwen_image":
+        sys.path.insert(0, "/content")
+        from model_loader import load_pipeline
+
+        pipe = load_pipeline(
+            model_source=source,
+            hbm_mode=params.get("hbm_mode", "resident"),
+            text_encoder_mode="qint8",
+            lora_source=params.get("lora", "none"),
+            lora_scale=float(params.get("lora_scale", 1.0)),
+            cache_dir=str(CACHE_DIR),
+        )
+        return {"kind": "qwen_image", "pipe": pipe, "device": tpu_device}
+
+    if task_group == "svg":
+        from huggingface_hub import snapshot_download
+        from safetensors import safe_open
+        from safetensors.torch import load_file
+        from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
+
+        enable_tpu_cuda_shim(tpu_device)
+        model_path = snapshot_download(source)
+        tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+        options: dict = {"low_cpu_mem_usage": True}
+        weights = list(Path(model_path).glob("model*.safetensors"))
+        if len(weights) == 1:
+            with safe_open(weights[0], framework="pt", device="cpu") as shard:
+                if shard.metadata() is None:
+                    options = {"low_cpu_mem_usage": False, "state_dict": load_file(weights[0])}
+        try:
+            model = AutoModel.from_pretrained(
+                model_path,
+                trust_remote_code=True,
+                use_safetensors=True,
+                torch_dtype=torch.bfloat16,
+                attn_implementation="eager",
+                **options,
+            )
+        except Exception:
+            model = AutoModelForCausalLM.from_pretrained(
+                model_path,
+                trust_remote_code=True,
+                torch_dtype=torch.bfloat16,
+                low_cpu_mem_usage=True,
+            )
+        model = model.eval().to(tpu_device)
+        return {"kind": "svg", "model": model, "tokenizer": tokenizer, "device": tpu_device, "source": source}
+
+    if task_group == "enhancer":
+        enable_tpu_cuda_shim(tpu_device)
+        if "kandinsky" in source.lower():
+            from kandinsky_image_sr import KandinskyImageSRPipeline  # type: ignore
+
+            pipe = KandinskyImageSRPipeline.from_pretrained(source, dtype=torch.bfloat16).to(tpu_device)
+            return {"kind": "kandinsky_sr", "pipe": pipe, "device": tpu_device}
+        if "swin2sr" in source.lower():
+            from transformers import AutoImageProcessor, Swin2SRForImageSuperResolution
+
+            processor = AutoImageProcessor.from_pretrained(source)
+            model = Swin2SRForImageSuperResolution.from_pretrained(source).eval().to(tpu_device)
+            return {"kind": "swin2sr", "processor": processor, "model": model, "device": tpu_device}
+        from diffusers import StableDiffusionUpscalePipeline
+
+        pipe = StableDiffusionUpscalePipeline.from_pretrained(source, torch_dtype=torch.bfloat16).to(tpu_device)
+        return {"kind": "sd_upscale", "pipe": pipe, "device": tpu_device}
+
+    raise ValueError(f"Unsupported task_group: {task_group}")
+
+
+def run_job(runner: dict, job: dict) -> tuple[list[str], str]:
+    import numpy as np
+    import torch
+
+    job_id = job["id"]
+    tab = job["tab"]
+    params = job.get("params") or {}
+    input_files = [
+        p if Path(p).exists() else str(WORK_DIR / Path(p).name)
+        for p in (job.get("input_files") or [])
+    ]
+
+    if runner["kind"] == "qwen_image":
+        from model_loader import apply_lora, build_rgba_prompt, configure_pipeline_for_tpu
+
+        pipe = runner["pipe"]
+        hbm_mode = params.get("hbm_mode", "resident")
+        configure_pipeline_for_tpu(pipe, tpu_device=runner["device"], hbm_mode=hbm_mode, text_encoder_mode="qint8")
+        lora = params.get("lora", "none")
+        apply_lora(pipe, lora, lora_scale=float(params.get("lora_scale", 1.0)), cache_dir=str(CACHE_DIR))
+
+        prompt = build_rgba_prompt(params.get("prompt", ""), bool(params.get("enable_rgba", False)))
+        neg = (params.get("negative_prompt") or "").strip()
+        cfg = float(params.get("true_cfg_scale", 4.0))
+        if cfg > 1.0 and not neg:
+            neg = " "
+        seed = int(params.get("seed", -1))
+        if seed < 0:
+            seed = int(time.time() * 1000) % (2**31 - 1)
+
+        kwargs: dict = {
+            "prompt": prompt,
+            "negative_prompt": neg if neg else None,
+            "true_cfg_scale": cfg,
+            "num_inference_steps": int(params.get("steps", 40)),
+            "num_images_per_prompt": int(params.get("count", 1)),
+            "generator": torch.Generator("cpu").manual_seed(seed),
+        }
+        w, h = int(params.get("width", 1024)), int(params.get("height", 1024))
+        if w > 0 and h > 0:
+            kwargs["width"] = w
+            kwargs["height"] = h
+        if tab == "image_edit" and input_files:
+            kwargs["image"] = [Image.open(p) for p in input_files[:10]]
+
+        with torch.inference_mode():
+            images = pipe(**kwargs).images
+
+        out_rels = []
+        for idx, img in enumerate(images):
+            out_file = DONE_DIR / f"{job_id}_{idx}.png"
+            img.save(out_file, format="PNG")
+            out_rels.append(f"content/done/{out_file.name}")
+        return out_rels, out_rels[0]
+
+    if runner["kind"] == "svg":
+        if not input_files:
+            raise ValueError("SVG Maker requires an input image")
+        model = runner["model"]
+        tokenizer = runner["tokenizer"]
+        temp = float(params.get("temperature", 0.0))
+        max_tokens = int(params.get("max_new_tokens", 16384))
+        prompt = params.get("prompt") or "<image> SVG:"
+
+        orig_gen = model.generate
+        def _gen(*a, **kw):
+            kw.pop("temperature", None)
+            kw["max_new_tokens"] = max_tokens
+            kw["no_repeat_ngram_size"] = 0
+            kw["repetition_penalty"] = 1
+            if temp > 0.0:
+                kw["do_sample"] = True
+                kw["temperature"] = temp
+            else:
+                kw["do_sample"] = False
+            return orig_gen(*a, **kw)
+        model.generate = _gen
+
+        with TemporaryDirectory() as tmpdir:
+            prepared = Path(tmpdir) / "input.png"
+            with Image.open(input_files[0]) as im:
+                ImageOps.pad(
+                    flatten_alpha(ImageOps.exif_transpose(im)),
+                    (2048, 2048),
+                    method=Image.Resampling.BICUBIC,
+                    color=(127, 127, 127),
+                ).save(prepared)
+            with torch.inference_mode():
+                raw = model.infer(
+                    tokenizer,
+                    prompt=prompt,
+                    image_file=str(prepared),
+                    output_path=tmpdir,
+                    base_size=2048,
+                    image_size=2048,
+                    crop_mode=False,
+                    eval_mode=True,
+                )
+
+        m = re.search(r"<svg\b.*?</svg>", str(raw), re.DOTALL)
+        if not m:
+            raise RuntimeError("Model output did not contain a complete <svg>...</svg> document")
+        svg_text = m.group()
+        ElementTree.fromstring(svg_text)
+
+        svg_path = DONE_DIR / f"{job_id}.svg"
+        svg_path.write_text(svg_text, encoding="utf-8")
+        preview_png = DONE_DIR / f"{job_id}_preview.png"
+        render_svg_preview(svg_text, preview_png)
+        return [f"content/done/{svg_path.name}", f"content/done/{preview_png.name}"], f"content/done/{preview_png.name}"
+
+    if runner["kind"] == "kandinsky_sr":
+        if not input_files:
+            raise ValueError("Enhancer requires an input image")
+        pipe = runner["pipe"]
+        with torch.inference_mode():
+            out_img = pipe(
+                input_files[0],
+                upscale_factor=int(params.get("upscale_factor", 2)),
+                creativity=int(params.get("creativity", 4)),
+            ).images[0]
+        out_file = DONE_DIR / f"{job_id}_sr.png"
+        out_img.save(out_file, format="PNG")
+        rel = f"content/done/{out_file.name}"
+        return [rel], rel
+
+    if runner["kind"] == "swin2sr":
+        if not input_files:
+            raise ValueError("Enhancer requires an input image")
+        img = Image.open(input_files[0]).convert("RGB")
+        inputs = runner["processor"](img, return_tensors="pt").to(runner["device"])
+        with torch.inference_mode():
+            out = runner["model"](**inputs).reconstruction.data.squeeze().float().cpu().clamp_(0, 1).numpy()
+        arr = (np.moveaxis(out, 0, -1) * 255.0).round().astype(np.uint8)
+        out_file = DONE_DIR / f"{job_id}_sr.png"
+        Image.fromarray(arr).save(out_file, format="PNG")
+        rel = f"content/done/{out_file.name}"
+        return [rel], rel
+
+    if runner["kind"] == "sd_upscale":
+        if not input_files:
+            raise ValueError("Enhancer requires an input image")
+        img = Image.open(input_files[0]).convert("RGB")
+        with torch.inference_mode():
+            out_img = runner["pipe"](
+                prompt=params.get("prompt", "high resolution detailed photograph"),
+                image=img,
+                noise_level=int(params.get("noise_level", 20)),
+                num_inference_steps=int(params.get("steps", 25)),
+                guidance_scale=float(params.get("guidance_scale", 7.5)),
+            ).images[0]
+        out_file = DONE_DIR / f"{job_id}_sr.png"
+        out_img.save(out_file, format="PNG")
+        rel = f"content/done/{out_file.name}"
+        return [rel], rel
+
+    raise ValueError(f"Unknown runner kind: {runner['kind']}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model-id", required=True)
+    parser.add_argument("--source", required=True)
+    parser.add_argument("--task-group", required=True)
+    parser.add_argument("--params-json", default="{}")
+    args = parser.parse_args()
+
+    init_params = json.loads(args.params_json)
+    write_worker_state("loading", args.model_id, detail="Installing dependencies...")
+    try:
+        install_model_deps(args.task_group, args.source)
+        write_worker_state("loading", args.model_id, detail="Loading weights onto TPU...")
+        runner = load_model_runner(args.task_group, args.model_id, args.source, init_params)
+        write_worker_state("ready", args.model_id, detail="Model ready on TPU")
+    except Exception as exc:
+        write_worker_state("error", args.model_id, error=str(exc))
+        raise
+
+    while True:
+        job_files = sorted(p for p in INBOX_DIR.glob("*.json") if not p.name.startswith("."))
+        if not job_files:
+            time.sleep(0.5)
+            continue
+        jf = job_files[0]
+        job = json.loads(jf.read_text(encoding="utf-8"))
+        jf.unlink(missing_ok=True)
+        jid = job["id"]
+        if (CANCEL_DIR / jid).exists():
+            write_job_status(jid, "cancelled", detail="Cancelled before start")
+            continue
+        write_worker_state("busy", args.model_id, detail=f"Running {jid}")
+        write_job_status(jid, "running", progress=10.0, detail="Generating on TPU...")
+        try:
+            outs, preview = run_job(runner, job)
+            if (CANCEL_DIR / jid).exists():
+                write_job_status(jid, "cancelled", detail="Cancelled")
+            else:
+                write_job_status(jid, "completed", progress=100.0, detail="Done", output_paths=outs, preview_path=preview)
+        except Exception as exc:
+            write_job_status(jid, "failed", error=str(exc))
+        finally:
+            gc.collect()
+            write_worker_state("ready", args.model_id, detail="Model ready on TPU")
+
+
+if __name__ == "__main__":
+    main()

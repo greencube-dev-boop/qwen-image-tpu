@@ -24,6 +24,7 @@ LORA_PRESETS: dict[str, tuple[str, str]] = {
     "p-q-5step": ("Comfy-Org/Qwen-Image-2.1", "loras/p_q_image_2.1_5_steps_v0.1_comfyui_bf16.safetensors"),
     "p-q-6step": ("Comfy-Org/Qwen-Image-2.1", "loras/p_q_image_2.1_6_steps_v0.2_comfyui_bf16.safetensors"),
     "p-q-8step": ("Comfy-Org/Qwen-Image-2.1", "loras/p_q_image_2.1_8_steps_v0.1_comfyui_bf16.safetensors"),
+    "uncensored-omni": ("chatrlabs/Qwen-Image-2.1-Uncensored-Omni-LoRA-v0.1", "chatrlabs-omni-lora-v0.1-bf16.safetensors"),
 }
 
 _HF_URL_RE = re.compile(r"^https?://huggingface\.co/([^/]+/[^/]+)/(?:blob|resolve)/[^/]+/(.+)$")
@@ -390,7 +391,12 @@ def load_pipeline(
     from diffusers import QwenImage21Pipeline, QwenImage21Transformer2DModel
 
     tpu_device = get_tpu_device()
-    ckpt_path = resolve_checkpoint(model_source, cache_dir=cache_dir, progress_cb=progress_cb)
+    is_hf_repo_dir = (
+        model_source.strip().count("/") == 1
+        and not model_source.strip().startswith(("hf://", "http://", "https://", "/"))
+        and not model_source.strip().endswith((".safetensors", ".gguf"))
+        and model_source.strip() not in MODEL_PRESETS
+    )
 
     # Quantize text_encoder before loading DiT to keep peak host RAM well below 47 GB
     preloaded_kwargs: dict[str, Any] = {}
@@ -408,20 +414,29 @@ def load_pipeline(
         del te_pipe
         gc.collect()
 
-    transformer = QwenImage21Transformer2DModel.from_single_file(
-        str(ckpt_path),
-        config=base_repo,
-        subfolder="transformer",
-        dtype=torch.bfloat16,
-    )
-    gc.collect()
-    pipe = QwenImage21Pipeline.from_pretrained(
-        base_repo,
-        transformer=transformer,
-        dtype=torch.bfloat16,
-        low_cpu_mem_usage=True,
-        **preloaded_kwargs,
-    )
+    if is_hf_repo_dir:
+        pipe = QwenImage21Pipeline.from_pretrained(
+            model_source.strip(),
+            dtype=torch.bfloat16,
+            low_cpu_mem_usage=True,
+            **preloaded_kwargs,
+        )
+    else:
+        ckpt_path = resolve_checkpoint(model_source, cache_dir=cache_dir, progress_cb=progress_cb)
+        transformer = QwenImage21Transformer2DModel.from_single_file(
+            str(ckpt_path),
+            config=base_repo,
+            subfolder="transformer",
+            dtype=torch.bfloat16,
+        )
+        gc.collect()
+        pipe = QwenImage21Pipeline.from_pretrained(
+            base_repo,
+            transformer=transformer,
+            dtype=torch.bfloat16,
+            low_cpu_mem_usage=True,
+            **preloaded_kwargs,
+        )
     configure_pipeline_for_tpu(
         pipe,
         tpu_device=tpu_device,

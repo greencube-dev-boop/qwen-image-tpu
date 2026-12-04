@@ -6,3 +6,10 @@ __pycache__/
 model_cache/
 outputs/
 .venv/
+build/
+dist/
+*.exe
+tpu_studio_settings.json
+tpu_studio_jobs.json
+_launch_*.py
+graphify-out/
