@@ -1,0 +1,8 @@
+diffusers>=0.41.0
+gguf>=0.14.0
+gradio>=4.44.0
+huggingface_hub>=0.26.0
+peft>=0.13.0
+pillow>=10.0.0
+protobuf>=4.25.0
+sentencepiece>=0.2.0
