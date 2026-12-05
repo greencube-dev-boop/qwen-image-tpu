@@ -242,6 +242,7 @@ class JobQueue:
                         data = json.load(f)
                     for job_data in data.get("jobs", []):
                         job = JobItem.from_dict(job_data)
+                        job.pool = _tab_to_pool(job.tab)
                         self._jobs[job.id] = job
                 except (json.JSONDecodeError, KeyError):
                     # Corrupted file, start fresh

@@ -218,3 +218,12 @@ def test_resident_mode_pins_all_blocks_and_runs_vae_on_cpu():
     assert enc_out.latent_dist.mean.device == "tpu:0"
     dec_out = pipe.vae.decode(FakeTensor("latents", "tpu:0"))
     assert dec_out.sample.device == "cpu"
+
+
+def test_prefetch_ignore_patterns_keeps_transformer_config_json():
+    import fnmatch
+    from model_loader import _prefetch_ignore_patterns
+
+    pats = _prefetch_ignore_patterns(is_hf_repo_dir=False)
+    assert not any(fnmatch.fnmatch("transformer/config.json", p) for p in pats)
+    assert any(fnmatch.fnmatch("transformer/diffusion_pytorch_model.safetensors", p) for p in pats)

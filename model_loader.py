@@ -385,6 +385,12 @@ def configure_pipeline_for_tpu(
     return pipe
 
 
+def _prefetch_ignore_patterns(is_hf_repo_dir: bool) -> list[str]:
+    if is_hf_repo_dir:
+        return ["*.gguf"]
+    return ["transformer/*.safetensors", "transformer/*.bin", "transformer/*.pt", "*.gguf"]
+
+
 def load_pipeline(
     model_source: str = "base-bf16",
     hbm_mode: str = "resident",
@@ -413,7 +419,7 @@ def load_pipeline(
     try:
         from huggingface_hub import snapshot_download
 
-        ignore = ["transformer/*", "*.gguf"] if not is_hf_repo_dir else ["*.gguf"]
+        ignore = _prefetch_ignore_patterns(is_hf_repo_dir)
         if stage_cb:
             stage_cb("downloading_model", f"Prefetching {base_repo} assets via HF Xet high-speed transfer...")
         local_base_dir = snapshot_download(

@@ -53,6 +53,7 @@ _QWEN_PARAMS = [
 
 _SVG_PARAMS = [
     ParamSpec("prompt", str, default="<image> SVG:"),
+    ParamSpec("image_size", int, default=1024, choices=[512, 1024, 2048]),
     ParamSpec("temperature", float, default=0.0, min_val=0.0, max_val=1.0, step=0.05, clamp=True),
     ParamSpec("max_new_tokens", int, default=16384, min_val=1024, max_val=32768, step=1024, clamp=True),
 ]

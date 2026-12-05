@@ -184,6 +184,48 @@ def enable_tpu_cuda_shim(tpu_device) -> None:
         F.interpolate = _tpu_interpolate  # type: ignore[assignment]
         F._tpu_interpolate_patched = True  # type: ignore[attr-defined]
 
+    if not getattr(F, "_tpu_sdpa_chunked_patched", False):
+        _orig_sdpa = F.scaled_dot_product_attention
+
+        def _tpu_sdpa(
+            query,
+            key,
+            value,
+            attn_mask=None,
+            dropout_p=0.0,
+            is_causal=False,
+            scale=None,
+            enable_gqa=False,
+        ):
+            # Chunk long self/vision-attention queries on TPU to avoid multi-GB XLA workspace OOM
+            if (
+                query.device.type == "tpu"
+                and attn_mask is None
+                and not is_causal
+                and (query.shape[-2] > 1024 or key.shape[-2] > 1024)
+            ):
+                k_rep, v_rep = key, value
+                if enable_gqa and k_rep.shape[-3] != query.shape[-3]:
+                    rep = query.shape[-3] // k_rep.shape[-3]
+                    k_rep = k_rep.repeat_interleave(rep, dim=-3)
+                    v_rep = v_rep.repeat_interleave(rep, dim=-3)
+                q_len = query.shape[-2]
+                chunk = 512
+                out_chunks = []
+                for start in range(0, q_len, chunk):
+                    qc = query[..., start : start + chunk, :]
+                    out_chunks.append(
+                        _orig_sdpa(qc, k_rep, v_rep, attn_mask=None, dropout_p=dropout_p, is_causal=False, scale=scale)
+                    )
+                return torch.cat(out_chunks, dim=-2)
+            kw: dict = {"attn_mask": attn_mask, "dropout_p": dropout_p, "is_causal": is_causal, "scale": scale}
+            if enable_gqa:
+                kw["enable_gqa"] = enable_gqa
+            return _orig_sdpa(query, key, value, **kw)
+
+        F.scaled_dot_product_attention = _tpu_sdpa  # type: ignore[assignment]
+        F._tpu_sdpa_chunked_patched = True  # type: ignore[attr-defined]
+
 
 def _install_flash_attn_tpu_stub() -> None:
     """Provide pure-PyTorch flash_attn stub after importing transformers (for dots.mocr-svg)."""
@@ -495,23 +537,25 @@ def run_job(runner: dict, job: dict) -> tuple[list[str], str]:
             return orig_gen(*a, **kw)
         model.generate = _gen
 
+        svg_size = int(params.get("image_size", 1024))
         with TemporaryDirectory() as tmpdir:
             prepared = Path(tmpdir) / "input.png"
             with Image.open(input_files[0]) as im:
                 ImageOps.pad(
                     flatten_alpha(ImageOps.exif_transpose(im)),
-                    (2048, 2048),
+                    (svg_size, svg_size),
                     method=Image.Resampling.BICUBIC,
                     color=(127, 127, 127),
                 ).save(prepared)
+            gc.collect()
             with torch.inference_mode():
                 raw = model.infer(
                     tokenizer,
                     prompt=prompt,
                     image_file=str(prepared),
                     output_path=tmpdir,
-                    base_size=2048,
-                    image_size=2048,
+                    base_size=svg_size,
+                    image_size=svg_size,
                     crop_mode=False,
                     eval_mode=True,
                 )

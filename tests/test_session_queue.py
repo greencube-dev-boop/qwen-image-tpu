@@ -113,3 +113,30 @@ def test_session_pool_updates_granular_stages_and_tracks_current_job_label(tmp_p
     busy = pool.get("a1@gmail.com")
     assert busy.state == "busy"
     assert "cyberpunk cat" in busy.current_job_label
+
+
+def test_job_queue_normalizes_legacy_svg_maker_pool_on_load(tmp_path):
+    import json
+    from session_queue import JobQueue
+
+    state_file = tmp_path / "legacy_jobs.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {
+                        "id": "job-1",
+                        "tab": "svg_maker",
+                        "model_id": "baidu-unlimited-svg",
+                        "params": {},
+                        "input_files": ["in.png"],
+                        "status": "queued",
+                        "pool": "svg_maker",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    q = JobQueue(state_path=state_file)
+    assert len(q.list_jobs(pool="svg")) == 1

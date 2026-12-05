@@ -171,6 +171,14 @@ class ColabContentsClient:
         except Exception:
             return False
 
+    def ensure_dir(self, remote_dir: str) -> None:
+        if self.exists(remote_dir):
+            return
+        try:
+            self._request("PUT", remote_dir, payload={"type": "directory"})
+        except Exception as exc:
+            _LOGGER.debug("ensure_dir(%s) ignored: %s", remote_dir, exc)
+
     def delete(self, remote_path: str) -> None:
         try:
             self._request("DELETE", remote_path)
@@ -216,7 +224,24 @@ class ColabTpuClient:
 
     def stop_session(self, account: str, session_name: str) -> tuple[bool, str]:
         rc, out = self._run(["colab", "-a", account, "stop", "-s", session_name], 60)
+        if "not found" in out.lower() and self._run is _default_cmd_runner:
+            self._unassign_server_side(account)
         return rc == 0, out
+
+    def _unassign_server_side(self, account: str) -> None:
+        """Best-effort cleanup if `colab new` timed out before saving sessions.json."""
+        try:
+            cmd = [
+                "python",
+                "-c",
+                "import os; os.environ['COLAB_CLI_ACCOUNT']="
+                + repr(account)
+                + "; from colab_cli.common import State; s=State(); "
+                + "[s.client.unassign(a.endpoint) for a in s.client.list_assignments()]",
+            ]
+            self._run(cmd, 30)
+        except Exception as exc:
+            _LOGGER.debug("Server-side unassign skipped for %s: %s", account, exc)
 
     def exec_python(self, account: str, session_name: str, script_path: str, timeout: int = 180) -> tuple[int, str]:
         cmd = ["colab", "-a", account, "exec", "-s", session_name, "-f", script_path, "--timeout", str(timeout)]

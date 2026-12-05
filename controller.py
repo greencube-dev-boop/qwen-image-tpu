@@ -526,22 +526,17 @@ class StudioController:
                 contents.put_text(f"content/cancel/{job_id}", "cancel")
         return self.job_queue.cancel_job(job_id, pool=self.session_pool)
 
-    def dispatch_once(self) -> bool:
-        claimed = self.job_queue.claim_next_job(self.session_pool)
-        if claimed is None:
-            return False
-        job, sess = claimed
-        contents = self._contents.get(sess.account)
-        if contents is None:
-            self.job_queue.fail_job(job.id, "Session connection missing", pool=self.session_pool)
-            return False
+    def _upload_and_submit_job(self, contents: Any, job: JobItem) -> None:
+        ensure = getattr(contents, "ensure_dir", None)
+        if callable(ensure):
+            ensure("content/work")
+            ensure("content/inbox")
 
         remote_inputs: list[str] = []
         for idx, local_path in enumerate(job.input_files):
             src = Path(local_path)
             if not src.exists():
-                self.job_queue.fail_job(job.id, f"Missing input file: {local_path}", pool=self.session_pool)
-                return False
+                raise FileNotFoundError(f"Missing input file: {local_path}")
             remote_rel = f"content/work/{job.id}_{idx}_{src.name}"
             contents.put_bytes(remote_rel, src.read_bytes())
             remote_inputs.append(f"/{remote_rel}")
@@ -554,6 +549,38 @@ class StudioController:
             "input_files": remote_inputs,
         }
         contents.put_text(f"content/inbox/{job.id}.json", json.dumps(payload))
+
+    def dispatch_once(self) -> bool:
+        claimed = self.job_queue.claim_next_job(self.session_pool)
+        if claimed is None:
+            return False
+        job, sess = claimed
+        contents = self._contents.get(sess.account)
+        if contents is None:
+            self.job_queue.fail_job(job.id, "Session connection missing", pool=self.session_pool)
+            return False
+
+        try:
+            self._upload_and_submit_job(contents, job)
+        except FileNotFoundError as exc:
+            self.job_queue.fail_job(job.id, str(exc), pool=self.session_pool)
+            return False
+        except Exception as exc:
+            self.logger.warning("Dispatch upload failed for job %s (%s); reconnecting Contents API...", job.id, exc)
+            try:
+                refreshed = self.tpu_client.connect_contents(sess.account, sess.session_name)
+                if refreshed is not None:
+                    with self._lock:
+                        self._contents[sess.account] = refreshed
+                    self._upload_and_submit_job(refreshed, job)
+                else:
+                    raise exc
+            except Exception as exc2:
+                err_msg = f"Dispatch failed: {exc2}"
+                self.logger.error("Job %s %s", job.id, err_msg)
+                self.job_queue.fail_job(job.id, err_msg, pool=self.session_pool)
+                return False
+
         self.logger.info("Dispatched job %s (tab=%s model=%s) -> %s", job.id, job.tab, job.model_id, sess.account)
         return True
 

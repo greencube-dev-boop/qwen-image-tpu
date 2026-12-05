@@ -278,3 +278,61 @@ def test_concurrent_start_sessions_never_collide_on_same_account(tmp_path):
         assert sorted(seen_calls) == ["u1@gmail.com", "u2@gmail.com"]
     finally:
         ctrl.shutdown(close_sessions=False)
+
+
+def test_dispatch_once_reconnects_or_releases_session_on_upload_http_404(tmp_path):
+    import urllib.error
+    from controller import StudioController
+
+    class FlakyContents:
+        def __init__(self, fail_first=True):
+            self.fail_first = fail_first
+            self.files = {}
+
+        def exists(self, path):
+            return path in self.files
+
+        def ensure_dir(self, path):
+            self.files[path] = b"<DIR>"
+
+        def put_bytes(self, path, raw):
+            if self.fail_first:
+                self.fail_first = False
+                raise urllib.error.HTTPError(path, 404, "Not Found", {}, None)
+            self.files[path] = raw
+
+        def put_text(self, path, text):
+            self.files[path] = text.encode("utf-8")
+
+        def get_text(self, path):
+            return self.files[path].decode("utf-8")
+
+    class Client:
+        def list_accounts(self):
+            return [{"email": "a1@gmail.com", "has_token": True}]
+
+        def provision_tpu(self, account, session_name):
+            return True, "Session READY."
+
+        def stop_session(self, account, session_name):
+            return True, "Stopped"
+
+        def connect_contents(self, account, session_name):
+            return FlakyContents(fail_first=False)
+
+        def exec_python(self, account, session_name, script_path, timeout=180):
+            return 0, "WORKER_STARTED"
+
+    img = tmp_path / "img.png"
+    img.write_bytes(b"PNG")
+    ctrl = StudioController(base_dir=tmp_path, tpu_client=Client(), start_dispatcher=False)
+    try:
+        ctrl.start_session("kandinsky-imagesr-2.0", tab="enhancer", blocking=True)
+        ctrl.session_pool.mark_ready("a1@gmail.com")
+        # Replace with a flaky client that fails on first upload, reconnect must recover cleanly!
+        ctrl._contents["a1@gmail.com"] = FlakyContents(fail_first=True)
+        job = ctrl.submit_job("enhancer", "kandinsky-imagesr-2.0", {"upscale_factor": 2}, input_files=[str(img)])
+        assert ctrl.dispatch_once() is True
+        assert ctrl.job_queue.get(job.id).status == "running"
+    finally:
+        ctrl.shutdown(close_sessions=False)
