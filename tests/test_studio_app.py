@@ -91,10 +91,15 @@ def test_studio_app_shared_sessions_queue_and_preview_click(tk_root, tmp_path):
         # Enqueue a creation job and check both create/edit panels show the shared queue
         create_panel.prompt_var.set("mountain sunrise")
         create_panel.on_generate()
+
+        # Enqueue an SVG Maker job and verify SVG Maker queue tree displays it!
+        svg_panel = app.task_panels["svg_maker"]
+        svg_panel.on_generate()
         app.refresh_now()
 
         assert len(create_panel.queue_tree.get_children()) == 1
         assert len(edit_panel.queue_tree.get_children()) == 1
+        assert len(svg_panel.queue_tree.get_children()) == 1
 
         # Create a real completed output image and verify clicking it renders preview cleanly
         img_path = tmp_path / "sample.png"

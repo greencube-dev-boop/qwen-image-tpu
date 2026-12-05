@@ -206,10 +206,10 @@ class ColabTpuClient:
         rc, out = self._run(["colab", "-a", account, "usage"], 30)
         return rc == 0, out
 
-    def provision_tpu(self, account: str, session_name: str) -> tuple[bool, str]:
+    def provision_tpu(self, account: str, session_name: str, timeout: int = 120) -> tuple[bool, str]:
         """Provision a TPU v5e1 runtime for `account`. Never uses GPU or CPU."""
         cmd = ["colab", "-a", account, "new", "-s", session_name, "--tpu", "v5e1"]
-        rc, out = self._run(cmd, 240)
+        rc, out = self._run(cmd, timeout)
         if rc == 0 and "READY" in out:
             return True, out
         return False, out or f"colab exited with {rc}"

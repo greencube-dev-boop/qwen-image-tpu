@@ -118,6 +118,7 @@ class TaskTabPanel(ttk.Frame):
 
         self.models: list[ModelSpec] = get_models_for_tab(tab_key)
         self.model_var = tk.StringVar(value=self.models[0].id if self.models else "")
+        self.model_spec_var = tk.StringVar(value="")
         self.target_session_var = tk.StringVar(value="Auto (any ready session)")
         self.session_status_var = tk.StringVar(value="Active Sessions: none")
         self.prompt_var = tk.StringVar()
@@ -158,8 +159,11 @@ class TaskTabPanel(ttk.Frame):
         self.session_combo = ttk.Combobox(top, textvariable=self.target_session_var, state="readonly")
         self.session_combo.grid(row=0, column=4, sticky="ew")
 
+        ttk.Label(top, textvariable=self.model_spec_var, style="Muted.TLabel").grid(
+            row=1, column=0, columnspan=5, sticky="w", pady=(5, 0)
+        )
         ttk.Label(top, textvariable=self.session_status_var, style="Muted.TLabel").grid(
-            row=1, column=0, columnspan=5, sticky="w", pady=(6, 0)
+            row=2, column=0, columnspan=5, sticky="w", pady=(2, 0)
         )
 
         # Left column: Prompts, Input Images, Dynamic Params
@@ -277,6 +281,7 @@ class TaskTabPanel(ttk.Frame):
         self.param_specs.clear()
 
         spec = self._current_spec()
+        self.model_spec_var.set(f"Model Spec: {spec.display_name}  |  Source: {spec.source}  |  Group: {spec.task_group}")
         self.params_frame.columnconfigure(1, weight=1)
 
         for idx, p in enumerate(spec.params):

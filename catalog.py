@@ -31,11 +31,11 @@ class ModelSpec:
 
 
 _QWEN_MODELS = [
-    "comfy-qwen-2.1-base",
     "comfy-qwen-2.1-turbo",
-    "qwen-2.1-diffusers",
     "qwen-2.1-uncensored-q4",
     "qwen-2.1-uncensored-q8",
+    "comfy-qwen-2.1-base",
+    "qwen-2.1-diffusers",
 ]
 
 _QWEN_PARAMS = [
@@ -93,17 +93,17 @@ def _build_enhancer_spec(model_id: str, source: str, display_name: str, params: 
 
 
 _MODEL_SPECS: dict[str, ModelSpec] = {
-    "comfy-qwen-2.1-base": _build_qwen_spec("comfy-qwen-2.1-base", "base-bf16", "Comfy-Org/Qwen-Image-2.1 (Base BF16)", steps_default=40),
-    "comfy-qwen-2.1-turbo": _build_qwen_spec("comfy-qwen-2.1-turbo", "turbo-bf16", "Comfy-Org/Qwen-Image-2.1 (Turbo BF16)", steps_default=8),
-    "qwen-2.1-diffusers": _build_qwen_spec("qwen-2.1-diffusers", "Qwen/Qwen-Image-2.1", "Qwen/Qwen-Image-2.1 (Diffusers)", steps_default=40),
-    "qwen-2.1-uncensored-q4": _build_qwen_spec("qwen-2.1-uncensored-q4", "hf://abenzerps/Qwen-Image-2.1-Uncensored-GGUF/qwen-image-2.1-turbo-Q4_K_M.gguf", "Qwen-Image-2.1 Uncensored (GGUF Q4_K_M)", steps_default=8),
-    "qwen-2.1-uncensored-q8": _build_qwen_spec("qwen-2.1-uncensored-q8", "hf://abenzerps/Qwen-Image-2.1-Uncensored-GGUF/qwen-image-2.1-turbo-Q8_0.gguf", "Qwen-Image-2.1 Uncensored (GGUF Q8_0)", steps_default=8),
-    "baidu-unlimited-svg": _build_svg_spec("baidu-unlimited-svg", "baidu/Unlimited-SVG", "baidu/Unlimited-SVG (2048px MoE)"),
-    "dots-mocr-svg": _build_svg_spec("dots-mocr-svg", "dots-studio/dots.mocr-svg", "dots-studio/dots.mocr-svg (MIT)"),
-    "kandinsky-imagesr-2.0": _build_enhancer_spec("kandinsky-imagesr-2.0", "kandinskylab/Kandinsky-ImageSR-2.0", "kandinskylab/Kandinsky-ImageSR-2.0", _ENHANCER_PARAMS_KANDINSKY),
-    "swin2sr-x4": _build_enhancer_spec("swin2sr-x4", "caidas/swin2SR-realworld-sr-x4-64-bsrgan-psnr", "Swin2SR RealWorld x4", _ENHANCER_PARAMS_SWIN2SR),
-    "swin2sr-x2": _build_enhancer_spec("swin2sr-x2", "caidas/swin2SR-classical-sr-x2-64", "Swin2SR Classical x2", _ENHANCER_PARAMS_SWIN2SR),
-    "sd-x4-upscaler": _build_enhancer_spec("sd-x4-upscaler", "radames/stable-diffusion-x4-upscaler-img2img", "Stable Diffusion x4 Upscaler", _ENHANCER_PARAMS_SD_X4),
+    "comfy-qwen-2.1-turbo": _build_qwen_spec("comfy-qwen-2.1-turbo", "turbo-bf16", "Comfy-Org/Qwen-Image-2.1 Turbo BF16 (8 steps, TPU v5e-1 verified)", steps_default=8),
+    "qwen-2.1-uncensored-q4": _build_qwen_spec("qwen-2.1-uncensored-q4", "hf://abenzerps/Qwen-Image-2.1-Uncensored-GGUF/qwen-image-2.1-turbo-Q4_K_M.gguf", "abenzerps/Qwen-Image-2.1-Uncensored Q4_K_M GGUF (4.4 GB fastest, auto->BF16)", steps_default=8),
+    "qwen-2.1-uncensored-q8": _build_qwen_spec("qwen-2.1-uncensored-q8", "hf://abenzerps/Qwen-Image-2.1-Uncensored-GGUF/qwen-image-2.1-turbo-Q8_0.gguf", "abenzerps/Qwen-Image-2.1-Uncensored Q8_0 GGUF (7.7 GB, auto->BF16)", steps_default=8),
+    "comfy-qwen-2.1-base": _build_qwen_spec("comfy-qwen-2.1-base", "base-bf16", "Comfy-Org/Qwen-Image-2.1 Base BF16 (~41 GB full model, 40 steps)", steps_default=40),
+    "qwen-2.1-diffusers": _build_qwen_spec("qwen-2.1-diffusers", "Qwen/Qwen-Image-2.1", "Qwen/Qwen-Image-2.1 Official Diffusers BF16 (sharded)", steps_default=40),
+    "baidu-unlimited-svg": _build_svg_spec("baidu-unlimited-svg", "baidu/Unlimited-SVG", "baidu/Unlimited-SVG (2048px MoE Image->SVG, TPU v5e-1 verified)"),
+    "dots-mocr-svg": _build_svg_spec("dots-mocr-svg", "dots-studio/dots.mocr-svg", "dots-studio/dots.mocr-svg (3B VLM Image->SVG, MIT)"),
+    "kandinsky-imagesr-2.0": _build_enhancer_spec("kandinsky-imagesr-2.0", "kandinskylab/Kandinsky-ImageSR-2.0", "kandinskylab/Kandinsky-ImageSR-2.0 (BF16 Super-Res 1x/2x/4x, TPU v5e-1 verified)", _ENHANCER_PARAMS_KANDINSKY),
+    "swin2sr-x4": _build_enhancer_spec("swin2sr-x4", "caidas/swin2SR-realworld-sr-x4-64-bsrgan-psnr", "caidas/swin2SR RealWorld x4 (~50 MB fastest, TPU v5e-1 verified)", _ENHANCER_PARAMS_SWIN2SR),
+    "swin2sr-x2": _build_enhancer_spec("swin2sr-x2", "caidas/swin2SR-classical-sr-x2-64", "caidas/swin2SR Classical x2 (~50 MB fastest, TPU v5e-1 verified)", _ENHANCER_PARAMS_SWIN2SR),
+    "sd-x4-upscaler": _build_enhancer_spec("sd-x4-upscaler", "radames/stable-diffusion-x4-upscaler-img2img", "radames/stable-diffusion-x4-upscaler-img2img (x4 prompt-guided, TPU v5e-1 verified)", _ENHANCER_PARAMS_SD_X4),
 }
 
 _TAB_MODELS = {

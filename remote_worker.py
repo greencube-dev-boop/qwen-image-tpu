@@ -90,33 +90,52 @@ def _pip_install(pkgs: list[str]) -> None:
 
 
 def install_model_deps(task_group: str, source: str) -> None:
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+    os.environ.setdefault("HF_XET_NUM_CONCURRENT_RANGE_GETS", "32")
     if task_group == "qwen_image":
-        _pip_install(["diffusers>=0.41.0", "accelerate", "safetensors", "gguf>=0.14.0", "peft>=0.13.0", "huggingface_hub", "sentencepiece", "protobuf"])
+        _pip_install(["diffusers>=0.41.0", "accelerate", "safetensors", "gguf>=0.14.0", "peft>=0.13.0", "huggingface_hub>=0.30.0", "sentencepiece", "protobuf"])
     elif task_group == "svg":
-        pkgs = ["transformers==4.46.3", "tokenizers==0.20.3", "safetensors", "einops", "addict", "easydict", "accelerate", "huggingface_hub", "resvg-py"]
+        if "dots" in source.lower():
+            pkgs = ["transformers>=4.51.3", "qwen-vl-utils", "torchvision", "accelerate", "safetensors", "huggingface_hub>=0.30.0", "resvg-py"]
+        else:
+            pkgs = ["transformers==4.46.3", "tokenizers==0.20.3", "safetensors", "einops", "addict", "easydict", "accelerate", "huggingface_hub", "resvg-py"]
         _pip_install(pkgs)
     elif task_group == "enhancer":
         if "kandinsky" in source.lower():
             _pip_install([
                 "diffusers>=0.41.0",
+                "huggingface_hub>=0.30.0",
                 "accelerate",
                 "safetensors",
                 "kandinsky-image-sr @ https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-GGUF/resolve/main/python/kandinsky_image_sr-1.1.1-py3-none-any.whl",
             ])
         else:
-            _pip_install(["diffusers>=0.41.0", "transformers>=4.46.0", "accelerate", "safetensors", "huggingface_hub"])
+            _pip_install(["diffusers>=0.41.0", "transformers>=4.46.0", "accelerate", "safetensors", "huggingface_hub>=0.30.0"])
 
 
 def enable_tpu_cuda_shim(tpu_device) -> None:
-    """Redirect hardcoded .cuda() calls in custom HF repos onto torch_tpu and fix non-contiguous group_norm."""
+    """Redirect CUDA helpers, autocast, non-contiguous group_norm, and bicubic_aa interpolate onto torch_tpu."""
     import torch
+    import torch.nn.functional as F
 
     torch.cuda.is_available = lambda: True  # type: ignore[assignment]
     torch.cuda.device_count = lambda: 1  # type: ignore[assignment]
     torch.cuda.current_device = lambda: 0  # type: ignore[assignment]
+    torch.cuda.is_bf16_supported = lambda *a, **kw: True  # type: ignore[assignment]
     torch.cuda.empty_cache = lambda: None  # type: ignore[assignment]
     torch.Tensor.cuda = lambda self, *a, **kw: self.to(tpu_device)  # type: ignore[method-assign]
     torch.nn.Module.cuda = lambda self, *a, **kw: self.to(tpu_device)  # type: ignore[method-assign]
+
+    if not getattr(torch, "_tpu_autocast_patched", False):
+        _orig_autocast = torch.amp.autocast
+
+        def _tpu_autocast(device_type="cuda", *args, **kwargs):
+            dt = "tpu" if str(device_type).startswith("cuda") else device_type
+            return _orig_autocast(dt, *args, **kwargs)
+
+        torch.autocast = _tpu_autocast  # type: ignore[assignment]
+        torch.amp.autocast = _tpu_autocast  # type: ignore[assignment]
+        torch._tpu_autocast_patched = True  # type: ignore[attr-defined]
 
     if not getattr(torch, "_tpu_group_norm_patched", False):
         _orig_group_norm = torch.group_norm
@@ -128,6 +147,93 @@ def enable_tpu_cuda_shim(tpu_device) -> None:
 
         torch.group_norm = _safe_group_norm  # type: ignore[assignment]
         torch._tpu_group_norm_patched = True  # type: ignore[attr-defined]
+
+    if not getattr(F, "_tpu_interpolate_patched", False):
+        _orig_interpolate = F.interpolate
+
+        def _tpu_interpolate(
+            input,
+            size=None,
+            scale_factor=None,
+            mode="nearest",
+            align_corners=None,
+            recompute_scale_factor=None,
+            antialias=False,
+        ):
+            if input.device.type == "tpu" and (antialias or mode == "bicubic"):
+                out = _orig_interpolate(
+                    input.to("cpu", dtype=torch.float32),
+                    size=size,
+                    scale_factor=scale_factor,
+                    mode=mode,
+                    align_corners=align_corners,
+                    recompute_scale_factor=recompute_scale_factor,
+                    antialias=antialias,
+                )
+                return out.to(device=input.device, dtype=input.dtype)
+            return _orig_interpolate(
+                input,
+                size=size,
+                scale_factor=scale_factor,
+                mode=mode,
+                align_corners=align_corners,
+                recompute_scale_factor=recompute_scale_factor,
+                antialias=antialias,
+            )
+
+        F.interpolate = _tpu_interpolate  # type: ignore[assignment]
+        F._tpu_interpolate_patched = True  # type: ignore[attr-defined]
+
+
+def _install_flash_attn_tpu_stub() -> None:
+    """Provide pure-PyTorch flash_attn stub after importing transformers (for dots.mocr-svg)."""
+    import importlib.machinery
+    import types
+    import torch
+    import torch.nn.functional as F
+    import transformers.utils.import_utils as tiu
+
+    tiu.is_flash_attn_2_available = lambda *a, **kw: False  # type: ignore[assignment]
+    if hasattr(tiu, "is_flash_attn_3_available"):
+        tiu.is_flash_attn_3_available = lambda *a, **kw: False  # type: ignore[assignment]
+
+    if "flash_attn" in sys.modules:
+        return
+    fa = types.ModuleType("flash_attn")
+    fa.__spec__ = importlib.machinery.ModuleSpec("flash_attn", None)
+
+    def _sdpa_varlen(
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        dropout_p=0.0,
+        softmax_scale=None,
+        causal=False,
+        **kw,
+    ):
+        outs = []
+        scale = softmax_scale or (1.0 / (q.shape[-1] ** 0.5))
+        for i in range(len(cu_seqlens_q) - 1):
+            qs, qe = int(cu_seqlens_q[i]), int(cu_seqlens_q[i + 1])
+            ks, ke = int(cu_seqlens_k[i]), int(cu_seqlens_k[i + 1])
+            qi = q[qs:qe].transpose(0, 1).unsqueeze(0)
+            ki = k[ks:ke].transpose(0, 1).unsqueeze(0)
+            vi = v[ks:ke].transpose(0, 1).unsqueeze(0)
+            oi = F.scaled_dot_product_attention(qi, ki, vi, is_causal=causal, scale=scale)
+            outs.append(oi.squeeze(0).transpose(0, 1))
+        return torch.cat(outs, dim=0)
+
+    fa.flash_attn_varlen_func = _sdpa_varlen  # type: ignore[attr-defined]
+    fa.flash_attn_func = (  # type: ignore[attr-defined]
+        lambda q, k, v, **kw: F.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        ).transpose(1, 2)
+    )
+    sys.modules["flash_attn"] = fa
 
 
 def flatten_alpha(image: Image.Image) -> Image.Image:
@@ -183,9 +289,25 @@ def load_model_runner(task_group: str, model_id: str, source: str, params: dict,
         from huggingface_hub import snapshot_download
         from safetensors import safe_open
         from safetensors.torch import load_file
-        from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
+        from transformers import AutoModel, AutoModelForCausalLM, AutoProcessor, AutoTokenizer
 
         enable_tpu_cuda_shim(tpu_device)
+        if "dots" in source.lower():
+            stage_cb("downloading_model", f"Downloading dots.mocr-svg model {source}...")
+            log(f"Downloading dots.mocr-svg repo: {source}")
+            # Avoid dots in directory name so HF dynamic module imports work cleanly
+            model_path = snapshot_download(source, local_dir=str(CACHE_DIR / "dots_mocr_svg"))
+            _install_flash_attn_tpu_stub()
+            stage_cb("loading_model", "Loading dots.mocr-svg onto TPU...")
+            model = AutoModelForCausalLM.from_pretrained(
+                model_path,
+                attn_implementation="eager",
+                torch_dtype=torch.bfloat16,
+                trust_remote_code=True,
+            ).eval().to(tpu_device)
+            processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
+            return {"kind": "dots_svg", "model": model, "processor": processor, "device": tpu_device, "source": source}
+
         stage_cb("downloading_model", f"Downloading SVG model {source}...")
         log(f"Downloading SVG repo: {source}")
         model_path = snapshot_download(source)
@@ -197,23 +319,14 @@ def load_model_runner(task_group: str, model_id: str, source: str, params: dict,
             with safe_open(weights[0], framework="pt", device="cpu") as shard:
                 if shard.metadata() is None:
                     options = {"low_cpu_mem_usage": False, "state_dict": load_file(weights[0])}
-        try:
-            model = AutoModel.from_pretrained(
-                model_path,
-                trust_remote_code=True,
-                use_safetensors=True,
-                torch_dtype=torch.bfloat16,
-                attn_implementation="eager",
-                **options,
-            )
-        except Exception:
-            model = AutoModelForCausalLM.from_pretrained(
-                model_path,
-                trust_remote_code=True,
-                torch_dtype=torch.bfloat16,
-                low_cpu_mem_usage=True,
-            )
-        model = model.eval().to(tpu_device)
+        model = AutoModel.from_pretrained(
+            model_path,
+            trust_remote_code=True,
+            use_safetensors=True,
+            torch_dtype=torch.bfloat16,
+            attn_implementation="eager",
+            **options,
+        ).eval().to(tpu_device)
         return {"kind": "svg", "model": model, "tokenizer": tokenizer, "device": tpu_device, "source": source}
 
     if task_group == "enhancer":
@@ -226,6 +339,8 @@ def load_model_runner(task_group: str, model_id: str, source: str, params: dict,
             pipe = KandinskyImageSRPipeline.from_pretrained(source, dtype=torch.bfloat16)
             stage_cb("loading_model", "Moving Kandinsky-ImageSR-2.0 onto TPU...")
             pipe = pipe.to(tpu_device)
+            if hasattr(pipe.transformer, "config") and hasattr(pipe.transformer.config, "baked_visual_modulation"):
+                pipe.transformer.config.baked_visual_modulation = False
             return {"kind": "kandinsky_sr", "pipe": pipe, "device": tpu_device}
         if "swin2sr" in source.lower():
             from transformers import AutoImageProcessor, Swin2SRForImageSuperResolution
@@ -312,6 +427,50 @@ def run_job(runner: dict, job: dict) -> tuple[list[str], str]:
             img.save(out_file, format="PNG")
             out_rels.append(f"content/done/{out_file.name}")
         return out_rels, out_rels[0]
+
+    if runner["kind"] == "dots_svg":
+        if not input_files:
+            raise ValueError("SVG Maker requires an input image")
+        from qwen_vl_utils import process_vision_info
+
+        model = runner["model"]
+        processor = runner["processor"]
+        max_tokens = int(params.get("max_new_tokens", 16384))
+        temp = float(params.get("temperature", 0.0))
+
+        with Image.open(input_files[0]) as im:
+            clean_im = flatten_alpha(ImageOps.exif_transpose(im))
+            w, h = clean_im.size
+            with TemporaryDirectory() as tmpdir:
+                in_path = Path(tmpdir) / "input.png"
+                clean_im.save(in_path)
+                prompt = params.get("prompt")
+                if not prompt or prompt.strip() == "<image> SVG:":
+                    prompt = f'Please generate the SVG code based on the image.viewBox="0 0 {w} {h}"'
+                messages = [{"role": "user", "content": [{"type": "image", "image": str(in_path)}, {"type": "text", "text": prompt}]}]
+                text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+                img_ins, vid_ins = process_vision_info(messages)
+                inputs = processor(text=[text], images=img_ins, videos=vid_ins, padding=True, return_tensors="pt").to(runner["device"])
+                inputs.pop("mm_token_type_ids", None)
+                gen_kw: dict = {"max_new_tokens": max_tokens}
+                if temp > 0.0:
+                    gen_kw.update({"do_sample": True, "temperature": temp})
+                with torch.inference_mode():
+                    gen_ids = model.generate(**inputs, **gen_kw)
+                trimmed = [out_ids[len(in_ids):] for in_ids, out_ids in zip(inputs.input_ids, gen_ids)]
+                raw = processor.batch_decode(trimmed, skip_special_tokens=True, clean_up_tokenization_spaces=False)[0]
+
+        m = re.search(r"<svg\b.*?</svg>", str(raw), re.DOTALL)
+        if not m:
+            raise RuntimeError(f"Model output did not contain a complete <svg>...</svg> document (sample={str(raw)[:160]!r})")
+        svg_text = m.group()
+        ElementTree.fromstring(svg_text)
+
+        svg_path = DONE_DIR / f"{job_id}.svg"
+        svg_path.write_text(svg_text, encoding="utf-8")
+        preview_png = DONE_DIR / f"{job_id}_preview.png"
+        render_svg_preview(svg_text, preview_png)
+        return [f"content/done/{svg_path.name}", f"content/done/{preview_png.name}"], f"content/done/{preview_png.name}"
 
     if runner["kind"] == "svg":
         if not input_files:

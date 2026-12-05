@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import os
 import re
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+os.environ.setdefault("HF_XET_NUM_CONCURRENT_RANGE_GETS", "32")
 
 from gguf_to_safetensors import convert_gguf_to_safetensors
 
@@ -404,13 +408,29 @@ def load_pipeline(
         and model_source.strip() not in MODEL_PRESETS
     )
 
+    # Pre-fetch shared base_repo assets (text encoder + VAE + tokenizer) once in parallel via Xet
+    local_base_dir: str | Path = base_repo
+    try:
+        from huggingface_hub import snapshot_download
+
+        ignore = ["transformer/*", "*.gguf"] if not is_hf_repo_dir else ["*.gguf"]
+        if stage_cb:
+            stage_cb("downloading_model", f"Prefetching {base_repo} assets via HF Xet high-speed transfer...")
+        local_base_dir = snapshot_download(
+            repo_id=base_repo,
+            ignore_patterns=ignore,
+            max_workers=8,
+        )
+    except Exception:
+        local_base_dir = base_repo
+
     # Quantize text_encoder before loading DiT to keep peak host RAM well below 47 GB
     preloaded_kwargs: dict[str, Any] = {}
     if text_encoder_mode == "qint8":
         if stage_cb:
-            stage_cb("downloading_model", f"Downloading & quantizing text encoder ({base_repo})...")
+            stage_cb("downloading_model", f"Loading & quantizing text encoder ({base_repo})...")
         te_pipe = QwenImage21Pipeline.from_pretrained(
-            base_repo,
+            str(local_base_dir),
             transformer=None,
             vae=None,
             dtype=torch.bfloat16,
@@ -437,7 +457,7 @@ def load_pipeline(
             stage_cb("loading_model", f"Loading transformer weights ({ckpt_path.name})...")
         transformer = QwenImage21Transformer2DModel.from_single_file(
             str(ckpt_path),
-            config=base_repo,
+            config=str(local_base_dir),
             subfolder="transformer",
             dtype=torch.bfloat16,
         )
@@ -445,7 +465,7 @@ def load_pipeline(
         if stage_cb:
             stage_cb("loading_model", "Assembling Qwen-Image-2.1 pipeline for TPU...")
         pipe = QwenImage21Pipeline.from_pretrained(
-            base_repo,
+            str(local_base_dir),
             transformer=transformer,
             dtype=torch.bfloat16,
             low_cpu_mem_usage=True,

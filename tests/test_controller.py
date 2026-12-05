@@ -231,3 +231,50 @@ def test_controller_failover_marks_unavailable_and_mirrors_colab_stages_and_shut
     ctrl.shutdown()
     assert any(acct == "good@gmail.com" for acct, _ in client.stopped)
     assert len(ctrl.session_pool.list_sessions()) == 0
+
+
+def test_concurrent_start_sessions_never_collide_on_same_account(tmp_path):
+    import threading
+    from controller import StudioController
+
+    seen_calls = []
+    lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=3.0)
+
+    class SlowTpuClient:
+        def list_accounts(self):
+            return [
+                {"email": "u1@gmail.com", "has_token": True},
+                {"email": "u2@gmail.com", "has_token": True},
+            ]
+
+        def provision_tpu(self, account, session_name):
+            with lock:
+                seen_calls.append(account)
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
+            return True, "Session READY."
+
+        def stop_session(self, account, session_name):
+            return True, "Stopped"
+
+        def connect_contents(self, account, session_name):
+            return None
+
+        def exec_python(self, account, session_name, script_path, timeout=180):
+            return 0, "OK"
+
+    ctrl = StudioController(base_dir=tmp_path, tpu_client=SlowTpuClient(), start_dispatcher=False)
+    ctrl.refresh_accounts()
+    try:
+        t1 = threading.Thread(target=ctrl.start_session, args=("swin2sr-x4", "enhancer"), kwargs={"blocking": True})
+        t2 = threading.Thread(target=ctrl.start_session, args=("swin2sr-x2", "enhancer"), kwargs={"blocking": True})
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        assert sorted(seen_calls) == ["u1@gmail.com", "u2@gmail.com"]
+    finally:
+        ctrl.shutdown(close_sessions=False)

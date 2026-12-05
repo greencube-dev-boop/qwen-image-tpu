@@ -68,7 +68,7 @@ class JobItem:
 _TAB_TO_POOL = {
     "image_create": "qwen_image",
     "image_edit": "qwen_image",
-    "svg_maker": "svg_maker",
+    "svg_maker": "svg",
     "enhancer": "enhancer",
 }
 
