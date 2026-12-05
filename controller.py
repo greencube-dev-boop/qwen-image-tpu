@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 import sys
 import threading
@@ -17,6 +19,17 @@ from tpu_client import ColabTpuClient
 
 
 WORKER_SCRIPTS = ("remote_worker.py", "model_loader.py", "gguf_to_safetensors.py")
+SETUP_STATES = {
+    "loading",
+    "session_loading",
+    "provisioning",
+    "installing_deps",
+    "downloading_model",
+    "converting_model",
+    "loading_model",
+    "testing_model",
+}
+ACTIVE_STATES = SETUP_STATES | {"ready", "busy"}
 
 
 @dataclass
@@ -68,6 +81,11 @@ class StudioController:
     ) -> None:
         self.base_dir = Path(base_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        self.log_path = self.base_dir / "logs" / "tpu_studio_debug.log"
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.logger, self._log_handler = self._setup_logger(self.log_path)
+        self.logger.info("StudioController initialized (base_dir=%s)", self.base_dir)
+
         self.settings_store = SettingsStore(self.base_dir / "tpu_studio_settings.json")
         self.settings = self.settings_store.load(str(self.base_dir / "outputs"))
         self.tpu_client = tpu_client or ColabTpuClient()
@@ -77,6 +95,9 @@ class StudioController:
 
         self.accounts: list[dict[str, Any]] = []
         self._contents: dict[str, Any] = {}
+        self._log_offsets: dict[str, int] = {}
+        self._unavailable_accounts: dict[str, str] = {}
+        self.last_error: str = ""
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._poll_interval = poll_interval
@@ -86,11 +107,34 @@ class StudioController:
             self._dispatcher_thread = threading.Thread(target=self._run_loop, daemon=True)
             self._dispatcher_thread.start()
 
+    def _setup_logger(self, log_path: Path) -> tuple[logging.Logger, logging.Handler]:
+        logger = logging.getLogger("tpu_studio")
+        logger.setLevel(logging.DEBUG)
+        for h in list(logger.handlers):
+            logger.removeHandler(h)
+            try:
+                h.close()
+            except Exception:
+                pass
+        handler = RotatingFileHandler(log_path, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8")
+        handler.setLevel(logging.DEBUG)
+        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        logger.addHandler(handler)
+        return logger, handler
+
+    def read_recent_logs(self, max_lines: int = 250) -> str:
+        if not self.log_path.exists():
+            return ""
+        lines = self.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-max_lines:])
+
     # ------------------------------------------------------------------
     # Account Management (TPU-only)
     # ------------------------------------------------------------------
 
-    def refresh_accounts(self) -> list[dict[str, Any]]:
+    def refresh_accounts(self, reset_unavailable: bool = False) -> list[dict[str, Any]]:
+        if reset_unavailable:
+            self.reset_unavailable_accounts()
         prev_quota = {a["email"]: a.get("quota_text", "") for a in self.accounts}
         disabled = set(self.settings.disabled_accounts)
         listed = self.tpu_client.list_accounts()
@@ -101,10 +145,30 @@ class StudioController:
                     "has_token": bool(item.get("has_token", False)),
                     "enabled": item["email"] not in disabled,
                     "quota_text": prev_quota.get(item["email"], ""),
+                    "unavailable": item["email"] in self._unavailable_accounts,
+                    "unavailable_reason": self._unavailable_accounts.get(item["email"], ""),
                 }
                 for item in listed
             ]
             return list(self.accounts)
+
+    def mark_account_unavailable(self, email: str, reason: str) -> None:
+        short = " ".join((reason or "Unavailable").splitlines()).strip()[:200]
+        with self._lock:
+            self._unavailable_accounts[email] = short
+            for a in self.accounts:
+                if a["email"] == email:
+                    a["unavailable"] = True
+                    a["unavailable_reason"] = short
+        self.logger.warning("Marked account unavailable for round: %s (%s)", email, short)
+
+    def reset_unavailable_accounts(self) -> None:
+        with self._lock:
+            self._unavailable_accounts.clear()
+            for a in self.accounts:
+                a["unavailable"] = False
+                a["unavailable_reason"] = ""
+        self.logger.info("Reset round-unavailable flags across all accounts")
 
     def toggle_account(self, email: str) -> bool:
         disabled = set(self.settings.disabled_accounts)
@@ -144,13 +208,13 @@ class StudioController:
     # TPU Session Lifecycle
     # ------------------------------------------------------------------
 
-    def _pick_available_account(self, preferred_account: Optional[str] = None) -> str:
+    def _candidate_accounts(self, preferred_account: Optional[str] = None) -> list[str]:
         with self._lock:
             if not self.accounts:
                 self.refresh_accounts()
             active_sessions = [
                 s for s in self.session_pool.list_sessions()
-                if s.state in ("loading", "ready", "busy")
+                if s.state in ACTIVE_STATES
             ]
             if len(active_sessions) >= self.settings.max_active_sessions:
                 raise RuntimeError(
@@ -160,11 +224,20 @@ class StudioController:
             if preferred_account:
                 if preferred_account in busy_accounts:
                     raise RuntimeError(f"Account {preferred_account} already has an active session.")
-                return preferred_account
-            for acct in self.accounts:
-                if acct.get("has_token") and acct.get("enabled", True) and acct["email"] not in busy_accounts:
-                    return acct["email"]
-        raise RuntimeError("No idle authenticated Colab accounts available.")
+                return [preferred_account]
+            candidates = [
+                acct["email"]
+                for acct in self.accounts
+                if acct.get("has_token")
+                and acct.get("enabled", True)
+                and acct["email"] not in busy_accounts
+                and acct["email"] not in self._unavailable_accounts
+            ]
+            if not candidates:
+                raise RuntimeError(
+                    "No available Colab accounts left in this round (check Account Manager or Reset Unavailable)."
+                )
+            return candidates
 
     def _resolve_model(self, model_id: str, tab: str) -> ModelSpec:
         try:
@@ -183,9 +256,11 @@ class StudioController:
         blocking: bool = False,
     ) -> str:
         spec = self._resolve_model(model_id, tab)
-        chosen = self._pick_available_account(account)
-        session_name = f"tpustudio_{len(self.session_pool.list_sessions()) + 1}_{int(time.time()) % 10000}"
-        self.session_pool.start_loading(chosen, session_name, spec.id, spec.task_group)
+        candidates = self._candidate_accounts(account)
+        self.logger.info(
+            "Requested TPU session: model=%s tab=%s candidates=%s blocking=%s",
+            spec.id, tab, candidates, blocking,
+        )
 
         merged_init = {
             "hbm_mode": self.settings.default_hbm_mode,
@@ -194,59 +269,137 @@ class StudioController:
         if init_params:
             merged_init.update(init_params)
 
-        def _boot() -> None:
-            ok, msg = self.tpu_client.provision_tpu(chosen, session_name)
-            if not ok:
-                self.session_pool.mark_error(chosen, msg)
+        chosen_holder: list[str] = []
+
+        def _boot_with_failover() -> None:
+            last_fail_msg = ""
+            for cand in candidates:
+                if self._stop_event.is_set():
+                    self.logger.info("Aborting TPU failover loop due to shutdown")
+                    return
+                session_name = f"tpustudio_{len(self.session_pool.list_sessions()) + 1}_{int(time.time()) % 10000}"
+                self.session_pool.start_loading(
+                    cand,
+                    session_name,
+                    spec.id,
+                    spec.task_group,
+                    state="session_loading",
+                    detail=f"Opening TPU v5e-1 session on {cand}...",
+                )
+                self.logger.info("[PROVISION] Trying TPU v5e-1 on account=%s session=%s model=%s", cand, session_name, spec.id)
+                ok, msg = self.tpu_client.provision_tpu(cand, session_name)
+                if not ok:
+                    last_fail_msg = msg
+                    self.mark_account_unavailable(cand, msg)
+                    self.session_pool.remove(cand)
+                    try:
+                        self.tpu_client.stop_session(cand, session_name)
+                    except Exception:
+                        pass
+                    continue
+
+                try:
+                    contents = self.tpu_client.connect_contents(cand, session_name)
+                except Exception as exc:
+                    last_fail_msg = str(exc)
+                    self.mark_account_unavailable(cand, f"Contents connect failed: {exc}")
+                    self.session_pool.remove(cand)
+                    try:
+                        self.tpu_client.stop_session(cand, session_name)
+                    except Exception:
+                        pass
+                    continue
+
+                self.logger.info("[PROVISION] TPU v5e-1 READY on account=%s session=%s; launching worker...", cand, session_name)
+                with self._lock:
+                    self._contents[cand] = contents
+                    self._log_offsets[cand] = 0
+
+                self.session_pool.update_stage(cand, "installing_deps", "Uploading worker & starting setup...")
+
+                if contents is not None:
+                    code_root = Path(__file__).resolve().parent
+                    for fname in WORKER_SCRIPTS:
+                        src = code_root / fname
+                        if src.exists():
+                            contents.put_text(f"content/{fname}", src.read_text(encoding="utf-8"))
+
+                launcher_code = (
+                    "import json, subprocess, sys\n"
+                    f"cmd = [sys.executable, '/content/remote_worker.py', "
+                    f"'--model-id', {json.dumps(spec.id)}, "
+                    f"'--source', {json.dumps(spec.source)}, "
+                    f"'--task-group', {json.dumps(spec.task_group)}, "
+                    f"'--params-json', {json.dumps(json.dumps(merged_init))}]\n"
+                    "log = open('/content/worker.log', 'w', encoding='utf-8')\n"
+                    "subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)\n"
+                    "print('WORKER_STARTED')\n"
+                )
+                launcher_path = self.base_dir / f"_launch_{cand.replace('@', '_')}.py"
+                launcher_path.write_text(launcher_code, encoding="utf-8")
+                try:
+                    rc, out = self.tpu_client.exec_python(cand, session_name, str(launcher_path), timeout=120)
+                finally:
+                    launcher_path.unlink(missing_ok=True)
+
+                if rc != 0:
+                    err = f"Failed launching remote worker ({rc}): {out}"
+                    self.logger.error("[WORKER LAUNCH] %s on %s", err, cand)
+                    self.session_pool.mark_error(cand, err)
+                    self.last_error = err
+                    return
+
+                chosen_holder.append(cand)
+                if contents is None:
+                    self.session_pool.mark_ready(cand)
+                else:
+                    self._poll_session_state(cand)
+                    self._pull_remote_worker_log(cand)
                 return
 
-            contents = self.tpu_client.connect_contents(chosen, session_name)
-            with self._lock:
-                self._contents[chosen] = contents
-
-            if contents is not None:
-                code_root = Path(__file__).resolve().parent
-                for fname in WORKER_SCRIPTS:
-                    src = code_root / fname
-                    if src.exists():
-                        contents.put_text(f"content/{fname}", src.read_text(encoding="utf-8"))
-
-            launcher_code = (
-                "import json, subprocess, sys\n"
-                f"cmd = [sys.executable, '/content/remote_worker.py', "
-                f"'--model-id', {json.dumps(spec.id)}, "
-                f"'--source', {json.dumps(spec.source)}, "
-                f"'--task-group', {json.dumps(spec.task_group)}, "
-                f"'--params-json', {json.dumps(json.dumps(merged_init))}]\n"
-                "log = open('/content/worker.log', 'w', encoding='utf-8')\n"
-                "subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)\n"
-                "print('WORKER_STARTED')\n"
-            )
-            launcher_path = self.base_dir / f"_launch_{chosen.replace('@', '_')}.py"
-            launcher_path.write_text(launcher_code, encoding="utf-8")
-            try:
-                rc, out = self.tpu_client.exec_python(chosen, session_name, str(launcher_path), timeout=120)
-            finally:
-                launcher_path.unlink(missing_ok=True)
-
-            if rc != 0:
-                self.session_pool.mark_error(chosen, f"Failed launching worker: {out}")
-                return
-
-            if contents is None:
-                self.session_pool.mark_ready(chosen)
-            else:
-                self._poll_session_state(chosen)
+            summary = f"All accounts failed to provision TPU v5e-1 for {spec.id}: {last_fail_msg}"
+            self.last_error = summary
+            self.logger.error(summary)
+            if blocking:
+                raise RuntimeError(summary)
 
         if blocking:
-            _boot()
-        else:
-            threading.Thread(target=_boot, daemon=True).start()
-        return chosen
+            _boot_with_failover()
+            return chosen_holder[0] if chosen_holder else candidates[0]
+        threading.Thread(target=_boot_with_failover, daemon=True).start()
+        return candidates[0]
+
+    def _pull_remote_worker_log(self, account: str) -> None:
+        contents = self._contents.get(account)
+        sess = self.session_pool.get(account)
+        if contents is None or sess is None:
+            return
+        try:
+            if not contents.exists("content/worker.log"):
+                return
+            full_text = contents.get_text("content/worker.log")
+        except Exception as exc:
+            self.logger.debug("Could not read worker.log for %s: %s", account, exc)
+            return
+
+        prev_off = self._log_offsets.get(account, 0)
+        if len(full_text) < prev_off:
+            prev_off = 0
+        delta = full_text[prev_off:]
+        if not delta:
+            return
+        self._log_offsets[account] = len(full_text)
+        for line in delta.splitlines():
+            clean = line.strip()
+            if clean:
+                self.logger.info("[COLAB %s|%s] %s", account, sess.session_name, clean)
 
     def _poll_session_state(self, account: str) -> None:
         sess = self.session_pool.get(account)
-        if sess is None or sess.state not in ("loading", "ready", "busy"):
+        if sess is None or sess.state in ("error", "stopped"):
+            return
+        self._pull_remote_worker_log(account)
+        if sess.state == "busy":
             return
         contents = self._contents.get(account)
         if contents is None:
@@ -257,22 +410,37 @@ class StudioController:
             data = json.loads(contents.get_text("content/status/_worker.json"))
         except Exception:
             return
-        state = data.get("state")
-        if state == "ready" and sess.state == "loading":
-            self.session_pool.mark_ready(account)
+        state = str(data.get("state") or "")
+        detail = str(data.get("detail") or "")
+        if state == "ready":
+            if sess.state != "ready":
+                self.logger.info("[SESSION %s] Transitioned -> ready (%s)", account, detail)
+                self.session_pool.mark_ready(account, detail=detail or "Ready to use")
         elif state == "error":
-            self.session_pool.mark_error(account, data.get("error") or "Worker initialization error")
+            err = data.get("error") or detail or "Worker initialization error"
+            self.logger.error("[SESSION %s] Transitioned -> error (%s)", account, err)
+            self.session_pool.mark_error(account, err)
+        elif state and (state != sess.state or (detail and detail != sess.detail)):
+            self.logger.info("[SESSION %s] Stage %s: %s", account, state, detail)
+            self.session_pool.update_stage(account, state, detail=detail)
 
     def stop_session(self, account: str) -> tuple[bool, str]:
         sess = self.session_pool.get(account)
         ok, msg = (True, "Stopped")
         if sess is not None:
-            ok, msg = self.tpu_client.stop_session(account, sess.session_name)
+            self.logger.info("Stopping TPU session %s on %s", sess.session_name, account)
+            self._pull_remote_worker_log(account)
+            try:
+                ok, msg = self.tpu_client.stop_session(account, sess.session_name)
+            except Exception as exc:
+                ok, msg = (False, str(exc))
+            self.logger.info("Stop session result for %s (%s): ok=%s msg=%s", account, sess.session_name, ok, msg)
             if sess.job_id:
-                self.job_queue.fail_job(sess.job_id, "Session stopped by user", pool=self.session_pool)
+                self.job_queue.fail_job(sess.job_id, "Session stopped", pool=self.session_pool)
         self.session_pool.remove(account)
         with self._lock:
             self._contents.pop(account, None)
+            self._log_offsets.pop(account, None)
         return ok, msg
 
     # ------------------------------------------------------------------
@@ -297,7 +465,7 @@ class StudioController:
         if self.settings.auto_start_on_generate:
             matching = [
                 s for s in self.session_pool.list_sessions(model_id=spec.id)
-                if s.state in ("loading", "ready", "busy")
+                if s.state in ACTIVE_STATES
                 and (not preferred_account or s.account == preferred_account)
             ]
             if not matching:
@@ -350,11 +518,12 @@ class StudioController:
             "input_files": remote_inputs,
         }
         contents.put_text(f"content/inbox/{job.id}.json", json.dumps(payload))
+        self.logger.info("Dispatched job %s (tab=%s model=%s) -> %s", job.id, job.tab, job.model_id, sess.account)
         return True
 
     def poll_active_jobs_once(self) -> None:
         for sess in self.session_pool.list_sessions():
-            if sess.state == "loading":
+            if sess.state in ACTIVE_STATES:
                 self._poll_session_state(sess.account)
 
         for job in self.job_queue.list_jobs():
@@ -402,10 +571,14 @@ class StudioController:
                     local_preview = local_outputs[0]
 
                 self.job_queue.complete_job(job.id, local_outputs, pool=self.session_pool, preview_path=local_preview)
+                self.logger.info("Completed job %s -> %s", job.id, local_outputs)
             elif stage == "failed":
-                self.job_queue.fail_job(job.id, data.get("error") or "Generation failed", pool=self.session_pool)
+                err_msg = data.get("error") or "Generation failed"
+                self.job_queue.fail_job(job.id, err_msg, pool=self.session_pool)
+                self.logger.error("Failed job %s: %s", job.id, err_msg)
             elif stage == "cancelled":
                 self.job_queue.cancel_job(job.id, pool=self.session_pool)
+                self.logger.info("Cancelled job %s", job.id)
 
     def list_generated(self, tab: Optional[str] = None) -> list[JobItem]:
         jobs = [j for j in self.job_queue.list_jobs(tab=tab) if j.status == "completed" and j.output_paths]
@@ -424,11 +597,32 @@ class StudioController:
             try:
                 self.poll_active_jobs_once()
                 self.dispatch_once()
-            except Exception:
-                pass
+            except Exception as exc:
+                self.logger.exception("Dispatcher loop error: %s", exc)
             self._stop_event.wait(self._poll_interval)
 
-    def shutdown(self) -> None:
+    def shutdown(self, close_sessions: bool = True) -> None:
+        self.logger.info("Shutdown initiated (close_sessions=%s)", close_sessions)
         self._stop_event.set()
         if self._dispatcher_thread is not None and self._dispatcher_thread.is_alive():
             self._dispatcher_thread.join(timeout=2.0)
+
+        if close_sessions:
+            sessions = self.session_pool.list_sessions()
+            if sessions:
+                self.logger.info("Closing %d open TPU session(s)...", len(sessions))
+                threads = [
+                    threading.Thread(target=self.stop_session, args=(s.account,), daemon=True)
+                    for s in sessions
+                ]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=20.0)
+        self.logger.info("Shutdown complete.")
+        try:
+            self._log_handler.flush()
+            self.logger.removeHandler(self._log_handler)
+            self._log_handler.close()
+        except Exception:
+            pass

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Callable
 import urllib.error
@@ -68,16 +70,31 @@ def load_session_connection(
     raise FileNotFoundError(f"Session '{session_name}' connection info not found for {account}")
 
 
+_LOGGER = logging.getLogger("tpu_studio")
+
+
 def _default_cmd_runner(cmd: list[str], timeout: int = 180) -> tuple[int, str]:
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        creationflags=_NO_WINDOW,
-    )
-    out = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-    return proc.returncode, out.strip()
+    t0 = time.time()
+    _LOGGER.debug("CLI exec: %s (timeout=%ss)", " ".join(cmd), timeout)
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=_NO_WINDOW,
+        )
+        out = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+        _LOGGER.debug("CLI done (%d in %.2fs): %s", proc.returncode, time.time() - t0, out[:600])
+        return proc.returncode, out
+    except subprocess.TimeoutExpired as exc:
+        partial = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+        msg = f"Command timed out after {timeout}s: {' '.join(cmd)} {partial}".strip()
+        _LOGGER.warning("CLI timeout: %s", msg)
+        return -1, msg
+    except Exception as exc:
+        _LOGGER.exception("CLI failed: %s", exc)
+        return -1, str(exc)
 
 
 class ColabContentsClient:

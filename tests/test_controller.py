@@ -133,3 +133,101 @@ def test_controller_persists_settings_and_auto_starts_when_enabled(tmp_path):
     assert ctrl2.settings.output_dir == str(out_dir)
     assert ctrl2.settings.auto_start_on_generate is True
     assert ctrl2.settings.max_active_sessions == 2
+
+
+def test_controller_failover_marks_unavailable_and_mirrors_colab_stages_and_shutdown(tmp_path):
+    from controller import StudioController
+
+    class FakeContents:
+        def __init__(self):
+            self.files = {}
+
+        def put_text(self, path, text):
+            self.files[path] = text.encode("utf-8")
+
+        def put_bytes(self, path, raw):
+            self.files[path] = raw
+
+        def get_text(self, path):
+            return self.files[path].decode("utf-8")
+
+        def get_bytes(self, path):
+            return self.files[path]
+
+        def exists(self, path):
+            return path in self.files
+
+    contents = FakeContents()
+
+    class FailoverTpuClient:
+        def __init__(self):
+            self.provision_attempts = []
+            self.stopped = []
+
+        def list_accounts(self):
+            return [
+                {"email": "bad@gmail.com", "has_token": True},
+                {"email": "good@gmail.com", "has_token": True},
+            ]
+
+        def provision_tpu(self, account, session_name):
+            self.provision_attempts.append(account)
+            if account == "bad@gmail.com":
+                return False, "412 Allocation refused: quota limit"
+            return True, "Session READY."
+
+        def stop_session(self, account, session_name):
+            self.stopped.append((account, session_name))
+            return True, "Stopped"
+
+        def connect_contents(self, account, session_name):
+            return contents
+
+        def exec_python(self, account, session_name, script_path, timeout=180):
+            contents.put_text(
+                "content/status/_worker.json",
+                json.dumps({"state": "installing_deps", "model_id": "qwen-2.1-uncensored-q4", "detail": "Running uv pip install"}),
+            )
+            contents.put_text("content/worker.log", "[REMOTE] Starting uv pip install\n")
+            return 0, "WORKER_STARTED"
+
+    client = FailoverTpuClient()
+    ctrl = StudioController(base_dir=tmp_path, tpu_client=client, start_dispatcher=False)
+    ctrl.refresh_accounts()
+
+    # First account fails -> marked unavailable for the round -> tries good@gmail.com!
+    chosen = ctrl.start_session("qwen-2.1-uncensored-q4", tab="image_create", blocking=True)
+    assert chosen == "good@gmail.com"
+    assert client.provision_attempts == ["bad@gmail.com", "good@gmail.com"]
+
+    bad_entry = next(a for a in ctrl.accounts if a["email"] == "bad@gmail.com")
+    assert bad_entry["unavailable"] is True
+    assert "412" in bad_entry["unavailable_reason"]
+
+    # Track granular stage transitions & Colab log mirroring
+    assert ctrl.session_pool.get("good@gmail.com").state == "installing_deps"
+    for st, det in (
+        ("downloading_model", "Downloading GGUF Q4_K_M"),
+        ("converting_model", "Converting GGUF -> Safetensors"),
+        ("testing_model", "Running TPU v5e1 sanity check"),
+        ("ready", "Model ready on TPU"),
+    ):
+        contents.put_text(
+            "content/status/_worker.json",
+            json.dumps({"state": st, "model_id": "qwen-2.1-uncensored-q4", "detail": det}),
+        )
+        ctrl.poll_active_jobs_once()
+        assert ctrl.session_pool.get("good@gmail.com").state == st
+        assert ctrl.session_pool.get("good@gmail.com").detail == det
+
+    # Colab logs mirrored locally into debug log
+    contents.put_text("content/worker.log", "[REMOTE] Starting uv pip install\n[REMOTE] Model ready on tpu:0\n")
+    ctrl.poll_active_jobs_once()
+    debug_text = ctrl.log_path.read_text(encoding="utf-8")
+    assert "[COLAB good@gmail.com" in debug_text
+    assert "[REMOTE] Model ready on tpu:0" in debug_text
+
+    # Shutdown closes ALL open TPU sessions!
+    ctrl.shutdown()
+    assert any(acct == "good@gmail.com" for acct, _ in client.stopped)
+    assert len(ctrl.session_pool.list_sessions()) == 0

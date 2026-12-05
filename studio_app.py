@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import os
 import subprocess
 import sys
@@ -21,6 +22,33 @@ def get_app_base_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
+
+
+STAGE_LABELS: dict[str, str] = {
+    "loading": "Session Loading",
+    "session_loading": "Session Loading",
+    "provisioning": "Session Loading",
+    "installing_deps": "Installing Deps",
+    "downloading_model": "Downloading Model",
+    "converting_model": "Converting Model",
+    "loading_model": "Loading Model",
+    "testing_model": "Testing TPU",
+    "ready": "Ready to Use",
+    "busy": "Running Task",
+    "error": "Error",
+    "stopped": "Stopped",
+}
+
+
+def format_session_stage(sess: Any) -> str:
+    label = STAGE_LABELS.get(getattr(sess, "state", ""), getattr(sess, "state", ""))
+    task = getattr(sess, "current_job_label", "")
+    detail = getattr(sess, "detail", "")
+    if getattr(sess, "state", "") == "busy" and task:
+        return f"{label}: {task}"
+    if detail:
+        return f"{label} ({detail[:48]})"
+    return label
 
 
 def _apply_dark_theme(root: tk.Tk) -> ttk.Style:
@@ -91,6 +119,7 @@ class TaskTabPanel(ttk.Frame):
         self.models: list[ModelSpec] = get_models_for_tab(tab_key)
         self.model_var = tk.StringVar(value=self.models[0].id if self.models else "")
         self.target_session_var = tk.StringVar(value="Auto (any ready session)")
+        self.session_status_var = tk.StringVar(value="Active Sessions: none")
         self.prompt_var = tk.StringVar()
         self.neg_prompt_var = tk.StringVar()
         self.param_vars: dict[str, tk.Variable] = {}
@@ -128,6 +157,10 @@ class TaskTabPanel(ttk.Frame):
         ttk.Label(top, text="Target Active Session:", style="Card.TLabel").grid(row=0, column=3, sticky="w", padx=(0, 6))
         self.session_combo = ttk.Combobox(top, textvariable=self.target_session_var, state="readonly")
         self.session_combo.grid(row=0, column=4, sticky="ew")
+
+        ttk.Label(top, textvariable=self.session_status_var, style="Muted.TLabel").grid(
+            row=1, column=0, columnspan=5, sticky="w", pady=(6, 0)
+        )
 
         # Left column: Prompts, Input Images, Dynamic Params
         left = ttk.Frame(self, style="Card.TFrame", padding=10)
@@ -415,12 +448,25 @@ class TaskTabPanel(ttk.Frame):
             subprocess.Popen(["xdg-open", str(folder)])
 
     def refresh(self) -> None:
-        # Refresh matching active sessions dropdown
+        # Refresh matching active sessions dropdown + granular live session stage/task banner
         sessions = self.controller.session_pool.list_sessions(task_group=self.pool_key)
-        opts = ["Auto (any ready session)"] + [f"{s.account} | {s.model_id} | {s.state}" for s in sessions]
+        opts = ["Auto (any ready session)"] + [
+            f"{s.account} | {s.model_id} | {format_session_stage(s)}"
+            for s in sessions
+        ]
+        prev_acct = self._selected_account()
         self.session_combo["values"] = opts
-        if self.target_session_var.get() not in opts:
+        if prev_acct:
+            matched = next((o for o in opts if o.startswith(prev_acct + " | ")), opts[0])
+            self.target_session_var.set(matched)
+        elif self.target_session_var.get() not in opts:
             self.target_session_var.set(opts[0])
+
+        if sessions:
+            summary = " | ".join(f"{s.account}: {format_session_stage(s)}" for s in sessions)
+            self.session_status_var.set(f"Active TPU Sessions: {summary}")
+        else:
+            self.session_status_var.set("Active TPU Sessions: none (click Start TPU Session)")
 
         # Refresh shared queue tree (image_create + image_edit share qwen_image pool)
         prev_q_sel = self.queue_tree.selection()
@@ -474,16 +520,17 @@ class AccountManagerPanel(ttk.Frame):
 
         self.tree = ttk.Treeview(
             self,
-            columns=("enabled", "account", "token", "model", "state", "quota"),
+            columns=("enabled", "account", "token", "model", "state", "task", "quota"),
             show="headings",
         )
         for col, title, w in (
-            ("enabled", "On", 45),
-            ("account", "Account", 190),
-            ("token", "Auth", 70),
-            ("model", "Loaded Model", 200),
-            ("state", "TPU State", 100),
-            ("quota", "TPU Quota / Last Check", 220),
+            ("enabled", "On", 40),
+            ("account", "Account", 175),
+            ("token", "Availability", 125),
+            ("model", "Loaded Model", 160),
+            ("state", "TPU Session Stage", 210),
+            ("task", "Running Queued Task", 190),
+            ("quota", "TPU Quota / Last Check", 150),
         ):
             self.tree.heading(col, text=title)
             self.tree.column(col, width=w, anchor="w")
@@ -493,9 +540,11 @@ class AccountManagerPanel(ttk.Frame):
         btns.grid(row=2, column=0, sticky="ew")
         ttk.Button(btns, text="Refresh", command=self.on_refresh).pack(side="left", padx=(0, 6))
         ttk.Button(btns, text="Toggle Enabled", command=self.on_toggle).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="Reset Unavailable", command=self.on_reset_unavailable).pack(side="left", padx=(0, 6))
         ttk.Button(btns, text="Check TPU Quota", command=self.on_check_quota).pack(side="left", padx=(0, 6))
         ttk.Button(btns, text="Add Account", command=self.on_add).pack(side="left", padx=(0, 6))
-        ttk.Button(btns, text="Remove Account", command=self.on_remove).pack(side="left", padx=(0, 12))
+        ttk.Button(btns, text="Remove Account", command=self.on_remove).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="View Debug Log", command=self.on_view_logs).pack(side="left", padx=(0, 12))
         ttk.Button(btns, text="Stop Active TPU Session", style="Accent.TButton", command=self.on_stop_session).pack(side="right")
 
     def _selected_email(self) -> Optional[str]:
@@ -529,6 +578,35 @@ class AccountManagerPanel(ttk.Frame):
             self.controller.remove_account(email)
             self.refresh()
 
+    def on_reset_unavailable(self) -> None:
+        self.controller.reset_unavailable_accounts()
+        self.app.set_status("Cleared round-unavailable account markers.")
+        self.refresh()
+
+    def on_view_logs(self) -> None:
+        win = tk.Toplevel(self)
+        win.title("TPU Studio Debug Log (Local + Colab Worker)")
+        win.geometry("960x560")
+        win.configure(bg="#16181f")
+
+        txt = tk.Text(win, bg="#111318", fg="#dce3f0", font=("Consolas", 9), wrap="none")
+        txt.pack(fill="both", expand=True, padx=8, pady=(8, 4))
+
+        def _reload() -> None:
+            txt.delete("1.0", tk.END)
+            txt.insert("1.0", self.controller.read_recent_logs(500) or "(Log is empty)")
+            txt.see(tk.END)
+
+        bar = ttk.Frame(win, padding=6)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Refresh Log", command=_reload).pack(side="left", padx=(0, 6))
+        ttk.Button(
+            bar,
+            text="Open Logs Folder",
+            command=lambda: os.startfile(str(self.controller.log_path.parent)) if sys.platform == "win32" else None,
+        ).pack(side="left")
+        _reload()
+
     def on_stop_session(self) -> None:
         email = self._selected_email()
         if not email:
@@ -545,11 +623,23 @@ class AccountManagerPanel(ttk.Frame):
             email = acct["email"]
             sess = self.controller.session_pool.get(email)
             on_mark = "[x]" if acct.get("enabled", True) else "[ ]"
-            tok_mark = "Ready" if acct.get("has_token") else "No Token"
+            if acct.get("unavailable"):
+                reason = acct.get("unavailable_reason") or "failed"
+                avail_txt = f"Unavailable ({reason[:28]})"
+            elif acct.get("has_token"):
+                avail_txt = "Available"
+            else:
+                avail_txt = "No Token"
             model_txt = sess.model_id if sess else "-"
-            state_txt = sess.state if sess else "idle"
+            stage_txt = format_session_stage(sess) if sess else "idle"
+            task_txt = (sess.current_job_label if sess and sess.current_job_label else "-")
             quota_txt = acct.get("quota_text", "")
-            self.tree.insert("", tk.END, iid=email, values=(on_mark, email, tok_mark, model_txt, state_txt, quota_txt))
+            self.tree.insert(
+                "",
+                tk.END,
+                iid=email,
+                values=(on_mark, email, avail_txt, model_txt, stage_txt, task_txt, quota_txt),
+            )
         for iid in prev:
             if self.tree.exists(iid):
                 self.tree.selection_add(iid)
@@ -632,6 +722,7 @@ class StudioApp:
         _apply_dark_theme(self.root)
 
         self.status_var = tk.StringVar(value="Ready — Colab TPU v5e-1 only mode")
+        self._last_seen_error: str = ""
         self.notebook = ttk.Notebook(self.root)
         self.notebook.pack(fill="both", expand=True, padx=6, pady=(6, 0))
 
@@ -667,6 +758,9 @@ class StudioApp:
         self.status_var.set(text)
 
     def refresh_now(self) -> None:
+        if self.controller.last_error and self.controller.last_error != self._last_seen_error:
+            self._last_seen_error = self.controller.last_error
+            self.set_status(self._last_seen_error)
         for panel in self.task_panels.values():
             panel.refresh()
         self.account_panel.refresh()
@@ -676,13 +770,19 @@ class StudioApp:
         self.root.after(400, self._refresh_loop)
 
     def _on_close(self) -> None:
-        self.controller.shutdown()
+        self.set_status("Closing all active TPU sessions...")
+        try:
+            self.root.update_idletasks()
+        except Exception:
+            pass
+        self.controller.shutdown(close_sessions=True)
         self.root.destroy()
 
 
 def main() -> None:
     root = tk.Tk()
     controller = StudioController(base_dir=get_app_base_dir(), start_dispatcher=True)
+    atexit.register(controller.shutdown, True)
     StudioApp(root, controller, start_refresh_loop=True)
     root.mainloop()
 

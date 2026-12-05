@@ -87,3 +87,29 @@ def test_job_queue_persists_and_recovers_interrupted_jobs(tmp_path):
     reloaded = q2.get(j.id)
     assert reloaded.status == "queued"
     assert reloaded.assigned_account is None
+
+
+def test_session_pool_updates_granular_stages_and_tracks_current_job_label(tmp_path):
+    from session_queue import JobQueue, SessionPool
+
+    pool = SessionPool()
+    s = pool.start_loading("a1@gmail.com", "s1", "qwen-2.1-uncensored-q4", "qwen_image")
+    for stage, detail in (
+        ("installing_deps", "Installing diffusers + gguf"),
+        ("downloading_model", "Downloading Q4_K_M GGUF"),
+        ("converting_model", "Converting GGUF -> BF16 Safetensors"),
+        ("loading_model", "Pinning blocks to TPU HBM"),
+        ("testing_model", "Running TPU warmup check"),
+    ):
+        pool.update_stage("a1@gmail.com", stage, detail=detail)
+        cur = pool.get("a1@gmail.com")
+        assert cur.state == stage
+        assert cur.detail == detail
+
+    pool.mark_ready("a1@gmail.com")
+    q = JobQueue(state_path=tmp_path / "q.json")
+    j = q.enqueue(tab="image_create", model_id="qwen-2.1-uncensored-q4", params={"prompt": "cyberpunk cat"})
+    q.claim_next_job(pool)
+    busy = pool.get("a1@gmail.com")
+    assert busy.state == "busy"
+    assert "cyberpunk cat" in busy.current_job_label

@@ -17,7 +17,9 @@ class SessionInfo:
     session_name: str
     model_id: str
     task_group: str
-    state: str = "loading"  # loading, ready, busy, error, stopped
+    state: str = "session_loading"  # session_loading, installing_deps, downloading_model, converting_model, loading_model, testing_model, ready, busy, error, stopped
+    detail: str = ""
+    current_job_label: str = ""
     session_url: str = ""
     token: str = ""
     error: str = ""
@@ -94,6 +96,8 @@ class SessionPool:
         task_group: str,
         session_url: str = "",
         token: str = "",
+        state: str = "session_loading",
+        detail: str = "Opening Colab TPU v5e-1 session...",
     ) -> SessionInfo:
         with self._lock:
             if account in self._sessions:
@@ -104,7 +108,9 @@ class SessionPool:
                 sess.task_group = task_group
                 sess.session_url = session_url
                 sess.token = token
-                sess.state = "loading"
+                sess.state = state
+                sess.detail = detail
+                sess.current_job_label = ""
                 sess.error = ""
                 sess.job_id = None
                 sess.updated_at = time.time()
@@ -114,27 +120,53 @@ class SessionPool:
                     session_name=session_name,
                     model_id=model_id,
                     task_group=task_group,
+                    state=state,
+                    detail=detail,
                     session_url=session_url,
                     token=token,
                 )
                 self._sessions[account] = sess
             return sess
 
-    def mark_ready(self, account: str) -> Optional[SessionInfo]:
+    def update_stage(
+        self,
+        account: str,
+        state: str,
+        detail: str = "",
+    ) -> Optional[SessionInfo]:
+        with self._lock:
+            sess = self._sessions.get(account)
+            if sess:
+                sess.state = state
+                if detail:
+                    sess.detail = detail
+                if state == "ready":
+                    sess.job_id = None
+                    sess.current_job_label = ""
+                    sess.error = ""
+                sess.updated_at = time.time()
+            return sess
+
+    def mark_ready(self, account: str, detail: str = "Ready to use") -> Optional[SessionInfo]:
         with self._lock:
             sess = self._sessions.get(account)
             if sess:
                 sess.state = "ready"
+                sess.detail = detail
                 sess.error = ""
+                sess.job_id = None
+                sess.current_job_label = ""
                 sess.updated_at = time.time()
             return sess
 
-    def mark_busy(self, account: str, job_id: str) -> Optional[SessionInfo]:
+    def mark_busy(self, account: str, job_id: str, job_label: str = "") -> Optional[SessionInfo]:
         with self._lock:
             sess = self._sessions.get(account)
             if sess:
                 sess.state = "busy"
                 sess.job_id = job_id
+                sess.current_job_label = job_label or job_id[:8]
+                sess.detail = f"Running {sess.current_job_label}"
                 sess.updated_at = time.time()
             return sess
 
@@ -144,7 +176,9 @@ class SessionPool:
             if sess:
                 sess.state = "error"
                 sess.error = error
+                sess.detail = error
                 sess.job_id = None
+                sess.current_job_label = ""
                 sess.updated_at = time.time()
             return sess
 
@@ -280,7 +314,15 @@ class JobQueue:
                     job.started_at = time.time()
                     job.updated_at = time.time()
 
-                    session_pool.mark_busy(session.account, job.id)
+                    prompt = str((job.params or {}).get("prompt") or "").strip()
+                    if prompt:
+                        label = f"{job.tab} [{job.id[:6]}]: {prompt[:38]}"
+                    elif job.input_files:
+                        label = f"{job.tab} [{job.id[:6]}]: {os.path.basename(job.input_files[0])}"
+                    else:
+                        label = f"{job.tab} [{job.id[:6]}] ({job.model_id})"
+
+                    session_pool.mark_busy(session.account, job.id, job_label=label)
 
                     self._save()
                     return (job, session)

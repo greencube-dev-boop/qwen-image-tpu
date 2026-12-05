@@ -157,10 +157,15 @@ def resolve_checkpoint(
     source: str,
     cache_dir: str | Path = "/content/model_cache",
     progress_cb=None,
+    stage_cb=None,
 ) -> Path:
     """Resolve a checkpoint from preset/URL/path and auto-convert `.gguf` to `.safetensors`."""
+    if stage_cb:
+        stage_cb("downloading_model", f"Downloading checkpoint: {source}")
     local_path = download_source(source, cache_dir=cache_dir)
     if local_path.suffix.lower() == ".gguf":
+        if stage_cb:
+            stage_cb("converting_model", f"Converting GGUF -> BF16 Safetensors: {local_path.name}")
         return convert_gguf_to_safetensors(local_path, output_dir=cache_dir, progress_cb=progress_cb)
     return local_path
 
@@ -385,6 +390,7 @@ def load_pipeline(
     cache_dir: str | Path = "/content/model_cache",
     base_repo: str = BASE_DIFFUSERS_REPO,
     progress_cb=None,
+    stage_cb=None,
 ):
     """Load Qwen-Image-2.1 (safetensors or auto-converted GGUF) onto Colab TPU or GPU."""
     import torch
@@ -401,6 +407,8 @@ def load_pipeline(
     # Quantize text_encoder before loading DiT to keep peak host RAM well below 47 GB
     preloaded_kwargs: dict[str, Any] = {}
     if text_encoder_mode == "qint8":
+        if stage_cb:
+            stage_cb("downloading_model", f"Downloading & quantizing text encoder ({base_repo})...")
         te_pipe = QwenImage21Pipeline.from_pretrained(
             base_repo,
             transformer=None,
@@ -415,6 +423,8 @@ def load_pipeline(
         gc.collect()
 
     if is_hf_repo_dir:
+        if stage_cb:
+            stage_cb("downloading_model", f"Downloading Hugging Face repo {model_source.strip()}...")
         pipe = QwenImage21Pipeline.from_pretrained(
             model_source.strip(),
             dtype=torch.bfloat16,
@@ -422,7 +432,9 @@ def load_pipeline(
             **preloaded_kwargs,
         )
     else:
-        ckpt_path = resolve_checkpoint(model_source, cache_dir=cache_dir, progress_cb=progress_cb)
+        ckpt_path = resolve_checkpoint(model_source, cache_dir=cache_dir, progress_cb=progress_cb, stage_cb=stage_cb)
+        if stage_cb:
+            stage_cb("loading_model", f"Loading transformer weights ({ckpt_path.name})...")
         transformer = QwenImage21Transformer2DModel.from_single_file(
             str(ckpt_path),
             config=base_repo,
@@ -430,6 +442,8 @@ def load_pipeline(
             dtype=torch.bfloat16,
         )
         gc.collect()
+        if stage_cb:
+            stage_cb("loading_model", "Assembling Qwen-Image-2.1 pipeline for TPU...")
         pipe = QwenImage21Pipeline.from_pretrained(
             base_repo,
             transformer=transformer,
@@ -437,6 +451,8 @@ def load_pipeline(
             low_cpu_mem_usage=True,
             **preloaded_kwargs,
         )
+    if stage_cb:
+        stage_cb("loading_model", f"Transferring DiT blocks to TPU ({hbm_mode})...")
     configure_pipeline_for_tpu(
         pipe,
         tpu_device=tpu_device,
@@ -445,6 +461,8 @@ def load_pipeline(
     )
 
     if lora_source and lora_source.strip().lower() != "none":
+        if stage_cb:
+            stage_cb("downloading_model", f"Downloading & applying LoRA ({lora_source})...")
         apply_lora(pipe, lora_source=lora_source, lora_scale=lora_scale, cache_dir=cache_dir)
 
     return pipe

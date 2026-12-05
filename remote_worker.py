@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
@@ -32,6 +33,11 @@ CACHE_DIR = Path("/content/model_cache")
 
 for _d in (INBOX_DIR, WORK_DIR, DONE_DIR, STATUS_DIR, CANCEL_DIR, CACHE_DIR):
     _d.mkdir(parents=True, exist_ok=True)
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
 
 
 def write_json_atomic(path: Path, payload: dict) -> None:
@@ -71,9 +77,16 @@ def write_job_status(
 
 
 def _pip_install(pkgs: list[str]) -> None:
+    log(f"Installing packages: {' '.join(pkgs)}")
+    t0 = time.time()
     cmd = ["uv", "pip", "install", "--system", "-q", *pkgs]
-    if subprocess.run(cmd).returncode != 0:
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", *pkgs], check=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        log(f"uv pip install returned {proc.returncode}; stderr={(proc.stderr or '')[-400:]!r}; falling back to pip")
+        proc2 = subprocess.run([sys.executable, "-m", "pip", "install", "-q", *pkgs], capture_output=True, text=True)
+        if proc2.returncode != 0:
+            raise RuntimeError(f"pip install failed ({proc2.returncode}): {(proc2.stderr or proc2.stdout or '')[-800:]}")
+    log(f"Packages installed in {time.time() - t0:.1f}s")
 
 
 def install_model_deps(task_group: str, source: str) -> None:
@@ -142,11 +155,14 @@ def render_svg_preview(svg_text: str, out_png: Path) -> Path:
         return out_png
 
 
-def load_model_runner(task_group: str, model_id: str, source: str, params: dict):
+def load_model_runner(task_group: str, model_id: str, source: str, params: dict, stage_cb=None):
     import torch
     import torch_tpu  # noqa: F401
 
     tpu_device = torch.device("tpu:0")
+    log(f"TPU device initialized: {tpu_device}")
+    if stage_cb is None:
+        stage_cb = lambda st, det="": write_worker_state(st, model_id, detail=det)
 
     if task_group == "qwen_image":
         sys.path.insert(0, "/content")
@@ -155,10 +171,11 @@ def load_model_runner(task_group: str, model_id: str, source: str, params: dict)
         pipe = load_pipeline(
             model_source=source,
             hbm_mode=params.get("hbm_mode", "resident"),
-            text_encoder_mode="qint8",
+            text_encoder_mode=params.get("te_mode", "qint8"),
             lora_source=params.get("lora", "none"),
             lora_scale=float(params.get("lora_scale", 1.0)),
             cache_dir=str(CACHE_DIR),
+            stage_cb=lambda st, det: (log(f"[{st}] {det}"), stage_cb(st, det)),
         )
         return {"kind": "qwen_image", "pipe": pipe, "device": tpu_device}
 
@@ -169,7 +186,10 @@ def load_model_runner(task_group: str, model_id: str, source: str, params: dict)
         from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
 
         enable_tpu_cuda_shim(tpu_device)
+        stage_cb("downloading_model", f"Downloading SVG model {source}...")
+        log(f"Downloading SVG repo: {source}")
         model_path = snapshot_download(source)
+        stage_cb("loading_model", f"Loading SVG tokenizer & weights onto TPU...")
         tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
         options: dict = {"low_cpu_mem_usage": True}
         weights = list(Path(model_path).glob("model*.safetensors"))
@@ -198,23 +218,44 @@ def load_model_runner(task_group: str, model_id: str, source: str, params: dict)
 
     if task_group == "enhancer":
         enable_tpu_cuda_shim(tpu_device)
+        stage_cb("downloading_model", f"Downloading Enhancer model {source}...")
+        log(f"Downloading/loading enhancer: {source}")
         if "kandinsky" in source.lower():
             from kandinsky_image_sr import KandinskyImageSRPipeline  # type: ignore
 
-            pipe = KandinskyImageSRPipeline.from_pretrained(source, dtype=torch.bfloat16).to(tpu_device)
+            pipe = KandinskyImageSRPipeline.from_pretrained(source, dtype=torch.bfloat16)
+            stage_cb("loading_model", "Moving Kandinsky-ImageSR-2.0 onto TPU...")
+            pipe = pipe.to(tpu_device)
             return {"kind": "kandinsky_sr", "pipe": pipe, "device": tpu_device}
         if "swin2sr" in source.lower():
             from transformers import AutoImageProcessor, Swin2SRForImageSuperResolution
 
             processor = AutoImageProcessor.from_pretrained(source)
-            model = Swin2SRForImageSuperResolution.from_pretrained(source).eval().to(tpu_device)
+            model = Swin2SRForImageSuperResolution.from_pretrained(source)
+            stage_cb("loading_model", "Moving Swin2SR onto TPU...")
+            model = model.eval().to(tpu_device)
             return {"kind": "swin2sr", "processor": processor, "model": model, "device": tpu_device}
         from diffusers import StableDiffusionUpscalePipeline
 
-        pipe = StableDiffusionUpscalePipeline.from_pretrained(source, torch_dtype=torch.bfloat16).to(tpu_device)
+        pipe = StableDiffusionUpscalePipeline.from_pretrained(source, torch_dtype=torch.bfloat16)
+        stage_cb("loading_model", "Moving SD x4 Upscaler onto TPU...")
+        pipe = pipe.to(tpu_device)
         return {"kind": "sd_upscale", "pipe": pipe, "device": tpu_device}
 
     raise ValueError(f"Unsupported task_group: {task_group}")
+
+
+def run_tpu_self_test(runner: dict) -> None:
+    """Verify TPU device execution works cleanly before marking session ready."""
+    import torch
+
+    dev = runner["device"]
+    t0 = time.time()
+    a = torch.ones((64, 64), dtype=torch.bfloat16, device=dev)
+    b = (a @ a).float().sum().item()
+    if b <= 0:
+        raise RuntimeError(f"Unexpected TPU self-test result: {b}")
+    log(f"TPU self-test passed (sum={b:.1f}, runner={runner['kind']}) in {time.time() - t0:.2f}s")
 
 
 def run_job(runner: dict, job: dict) -> tuple[list[str], str]:
@@ -385,14 +426,24 @@ def main() -> None:
     args = parser.parse_args()
 
     init_params = json.loads(args.params_json)
-    write_worker_state("loading", args.model_id, detail="Installing dependencies...")
+    log(f"Worker started: model_id={args.model_id} source={args.source} task_group={args.task_group} python={sys.version.split()[0]}")
+    write_worker_state("installing_deps", args.model_id, detail="Installing model dependencies...")
     try:
         install_model_deps(args.task_group, args.source)
-        write_worker_state("loading", args.model_id, detail="Loading weights onto TPU...")
-        runner = load_model_runner(args.task_group, args.model_id, args.source, init_params)
+        runner = load_model_runner(
+            args.task_group,
+            args.model_id,
+            args.source,
+            init_params,
+            stage_cb=lambda st, det: write_worker_state(st, args.model_id, detail=det),
+        )
+        write_worker_state("testing_model", args.model_id, detail="Running TPU v5e-1 warmup self-test...")
+        run_tpu_self_test(runner)
         write_worker_state("ready", args.model_id, detail="Model ready on TPU")
+        log(f"Session READY for {args.model_id}")
     except Exception as exc:
-        write_worker_state("error", args.model_id, error=str(exc))
+        log(f"FATAL INIT ERROR: {exc}\n{traceback.format_exc()}")
+        write_worker_state("error", args.model_id, detail=str(exc), error=str(exc))
         raise
 
     while True:
@@ -405,17 +456,23 @@ def main() -> None:
         jf.unlink(missing_ok=True)
         jid = job["id"]
         if (CANCEL_DIR / jid).exists():
+            log(f"Job {jid} cancelled before start")
             write_job_status(jid, "cancelled", detail="Cancelled before start")
             continue
-        write_worker_state("busy", args.model_id, detail=f"Running {jid}")
+        log(f"Starting job {jid} tab={job.get('tab')} model={job.get('model_id')} inputs={job.get('input_files')}")
+        write_worker_state("busy", args.model_id, detail=f"Running {job.get('tab')} {jid[:8]}")
         write_job_status(jid, "running", progress=10.0, detail="Generating on TPU...")
+        t_job = time.time()
         try:
             outs, preview = run_job(runner, job)
             if (CANCEL_DIR / jid).exists():
+                log(f"Job {jid} cancelled after run")
                 write_job_status(jid, "cancelled", detail="Cancelled")
             else:
+                log(f"Completed job {jid} in {time.time() - t_job:.1f}s -> {outs}")
                 write_job_status(jid, "completed", progress=100.0, detail="Done", output_paths=outs, preview_path=preview)
         except Exception as exc:
+            log(f"Job {jid} FAILED: {exc}\n{traceback.format_exc()}")
             write_job_status(jid, "failed", error=str(exc))
         finally:
             gc.collect()

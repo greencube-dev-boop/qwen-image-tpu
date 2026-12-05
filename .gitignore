@@ -12,4 +12,6 @@ dist/
 tpu_studio_settings.json
 tpu_studio_jobs.json
 _launch_*.py
+logs/
+*.log
 graphify-out/

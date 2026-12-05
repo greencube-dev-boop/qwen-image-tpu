@@ -2,10 +2,22 @@ import io
 import json
 import tkinter as tk
 from pathlib import Path
+import pytest
 from PIL import Image
 
 
-def _make_app(tmp_path):
+@pytest.fixture(scope="module")
+def tk_root():
+    root = tk.Tk()
+    root.withdraw()
+    yield root
+    try:
+        root.destroy()
+    except tk.TclError:
+        pass
+
+
+def _make_app(tk_root, tmp_path):
     from controller import StudioController
     from studio_app import StudioApp
 
@@ -37,15 +49,15 @@ def _make_app(tmp_path):
         def check_usage(self, account):
             return True, "TPU v5e-1 available"
 
-    root = tk.Tk()
-    root.withdraw()
+    win = tk.Toplevel(tk_root)
+    win.withdraw()
     ctrl = StudioController(base_dir=tmp_path, tpu_client=FakeTpuClient(), start_dispatcher=False)
-    app = StudioApp(root, ctrl, start_refresh_loop=False)
-    return root, ctrl, app
+    app = StudioApp(win, ctrl, start_refresh_loop=False)
+    return win, ctrl, app
 
 
-def test_studio_app_has_all_six_tabs_and_dynamic_params(tmp_path):
-    root, ctrl, app = _make_app(tmp_path)
+def test_studio_app_has_all_six_tabs_and_dynamic_params(tk_root, tmp_path):
+    root, ctrl, app = _make_app(tk_root, tmp_path)
     try:
         tab_titles = [app.notebook.tab(tid, "text") for tid in app.notebook.tabs()]
         assert tab_titles == [
@@ -70,8 +82,8 @@ def test_studio_app_has_all_six_tabs_and_dynamic_params(tmp_path):
         root.destroy()
 
 
-def test_studio_app_shared_sessions_queue_and_preview_click(tmp_path):
-    root, ctrl, app = _make_app(tmp_path)
+def test_studio_app_shared_sessions_queue_and_preview_click(tk_root, tmp_path):
+    root, ctrl, app = _make_app(tk_root, tmp_path)
     try:
         create_panel = app.task_panels["image_create"]
         edit_panel = app.task_panels["image_edit"]
@@ -99,3 +111,38 @@ def test_studio_app_shared_sessions_queue_and_preview_click(tmp_path):
     finally:
         ctrl.shutdown()
         root.destroy()
+
+
+def test_account_manager_shows_stage_running_task_unavailable_and_closes_on_exit(tk_root, tmp_path):
+    root, ctrl, app = _make_app(tk_root, tmp_path)
+    fake_client = ctrl.tpu_client
+    ctrl.refresh_accounts()
+    ctrl.mark_account_unavailable("a2@gmail.com", "412 quota exceeded")
+
+    ctrl.session_pool.start_loading(
+        "a1@gmail.com",
+        "tpustudio_1",
+        "qwen-2.1-uncensored-q4",
+        "qwen_image",
+        state="converting_model",
+        detail="Converting GGUF -> Safetensors",
+    )
+    app.refresh_now()
+
+    a1_vals = app.account_panel.tree.item("a1@gmail.com", "values")
+    a2_vals = app.account_panel.tree.item("a2@gmail.com", "values")
+    assert any("Converting" in str(v) for v in a1_vals)
+    assert any("Unavailable" in str(v) or "412" in str(v) for v in a2_vals)
+
+    # Mark ready and claim a queued job -> Account Manager shows running task
+    ctrl.session_pool.mark_ready("a1@gmail.com")
+    j = ctrl.submit_job("image_create", "qwen-2.1-uncensored-q4", {"prompt": "neon phoenix"})
+    ctrl.job_queue.claim_next_job(ctrl.session_pool)
+    app.refresh_now()
+
+    a1_busy_vals = app.account_panel.tree.item("a1@gmail.com", "values")
+    assert any("neon phoenix" in str(v) for v in a1_busy_vals)
+
+    # Closing app must close all active TPU sessions
+    app._on_close()
+    assert any(acct == "a1@gmail.com" for acct, _ in fake_client.stopped)
